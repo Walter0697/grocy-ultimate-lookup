@@ -57,6 +57,7 @@ from app.models import (
 )
 from app.orchestrator import LookupOrchestrator
 from app.scanner_devices import ScannerDeviceRegistry, expected_device_token
+from app.scanner_locations import build_scanner_location_router
 from app.scanner_service import DeviceScanConflict, ScannerService
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,7 @@ catalog_source_registry = CommunityCatalogSourceRegistry(app_settings_store)
 orchestrator = LookupOrchestrator(settings_store=app_settings_store)
 scanner = ScannerService(lookup=orchestrator)
 scanner_devices = ScannerDeviceRegistry()
+app.include_router(build_scanner_location_router(lambda: scanner.grocy.get_objects("locations")))
 manual_category_store = ManualCategoryStore(settings.manual_categories_path)
 static_path = Path(__file__).parent / "static"
 uploaded_images_path = Path(settings.uploaded_images_path)
