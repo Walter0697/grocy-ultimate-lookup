@@ -57,7 +57,7 @@ from app.models import (
 )
 from app.orchestrator import LookupOrchestrator
 from app.scanner_devices import ScannerDeviceRegistry, expected_device_token
-from app.scanner_service import ScannerService
+from app.scanner_service import DeviceScanConflict, ScannerService
 
 logger = logging.getLogger(__name__)
 
@@ -512,13 +512,21 @@ async def external_dashboard_request_image_review(
     return await dashboard_request_image_review(product_id)
 
 
+@app.get("/scanner/capabilities")
+async def scanner_capabilities() -> dict[str, str]:
+    return {"receipt_protocol": "device-scan-v1"}
+
+
 @app.post("/scanner/scan", response_model=DeviceScanResponse)
 async def create_device_scan(
     event: DeviceScanRequest,
     x_scanner_token: str | None = Header(default=None),
 ) -> DeviceScanResponse:
     require_scanner_token(event.device_id, x_scanner_token)
-    return await scanner.process_device_scan(event)
+    try:
+        return await scanner.process_device_scan(event)
+    except DeviceScanConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @app.post("/scanner/heartbeat", response_model=DeviceStatus)

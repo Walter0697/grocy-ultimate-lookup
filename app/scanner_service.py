@@ -1,6 +1,7 @@
 import json
+from hashlib import sha256
 import logging
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from app.app_settings import AppSettingsStore
 from app.auto_created_store import AutoCreatedProductStore
@@ -20,9 +21,13 @@ from app.models import (
 )
 from app.orchestrator import LookupOrchestrator
 from app.product_edit_history import ProductEditHistoryStore
-from app.scan_events import ScanEventStore
+from app.scan_events import DEVICE_RECEIPT_PREFIX, ScanEventStore
 
 logger = logging.getLogger(__name__)
+
+
+class DeviceScanConflict(ValueError):
+    """A device reused its receipt ID with a different stock operation."""
 
 
 class ScannerService:
@@ -62,17 +67,25 @@ class ScannerService:
             return self.store.update(request.event_id, status="failed", error=str(exc))
 
     async def process_device_scan(self, request: DeviceScanRequest) -> dict:
-        event = await self.process(
-            ScanEventRequest(
-                event_id=self._device_event_id(request.device_id),
-                device_id=request.device_id,
-                barcode=request.barcode,
-                mode=request.mode,
-                quantity=request.quantity,
-                location_id=request.location_id,
-            )
+        event_id = self._device_event_id(request.device_id, request.request_id)
+        operation = ScanEventRequest(
+            event_id=event_id,
+            device_id=request.device_id,
+            barcode=request.barcode,
+            mode=request.mode,
+            quantity=request.quantity,
+            location_id=request.location_id,
         )
-        return self._device_response(event)
+        event = await self.process(operation)
+        if request.request_id is not None:
+            # The same ID represents the exact original scan, not the next item.
+            if any(event[key] != getattr(operation, key) for key in
+                   ("device_id", "barcode", "mode", "quantity", "location_id")):
+                raise DeviceScanConflict("Scan request ID was reused with a different operation")
+        response = self._device_response(event)
+        if request.request_id is not None:
+            response["request_id"] = request.request_id
+        return response
 
     async def preview(self, barcode: str) -> dict:
         grocy_product = await self.grocy.find_product_by_barcode(barcode)
@@ -556,7 +569,11 @@ class ScannerService:
         )
 
     @staticmethod
-    def _device_event_id(device_id: str) -> str:
+    def _device_event_id(device_id: str, request_id: UUID | None = None) -> str:
+        if request_id is not None:
+            # Hash the complete device identity so similar names cannot collide.
+            digest = sha256(device_id.encode("utf-8")).hexdigest()
+            return f"{DEVICE_RECEIPT_PREFIX}{digest}-{request_id.hex}"
         safe_device = "".join(char if char.isalnum() or char in {"-", "_"} else "-" for char in device_id).strip("-")
         return f"{safe_device or 'device'}-{uuid4().hex}"
 
@@ -569,6 +586,10 @@ class ScannerService:
             message = "Product needs dashboard review before stock can be changed"
         elif event["status"] == "researching":
             message = "Product lookup is still researching; check the dashboard"
+        elif event["status"] == "processing":
+            message = "Original scan is still processing; check the same receipt, not a new scan"
+        elif event["status"] == "dismissed":
+            message = "Original scan receipt was dismissed; no additional stock change applied"
         else:
             message = event.get("error") or "Scan failed; check the dashboard"
         return {

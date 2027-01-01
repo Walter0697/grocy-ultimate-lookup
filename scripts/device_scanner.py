@@ -5,14 +5,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+from pathlib import Path
 import sys
+import sqlite3
+import threading
 import urllib.error
 import urllib.request
+from uuid import uuid4
 
 try:
-    from scanner_state import DEFAULT_STATE_PATH, payload_from_state, read_state
+    from scanner_state import DEFAULT_STATE_PATH, FileScannerState, payload_from_state, read_state
 except ImportError:  # pragma: no cover - used when imported as scripts.device_scanner
-    from scripts.scanner_state import DEFAULT_STATE_PATH, payload_from_state, read_state
+    from scripts.scanner_state import DEFAULT_STATE_PATH, FileScannerState, payload_from_state, read_state
 
 try:
     from linux_input import (
@@ -30,6 +35,12 @@ except ImportError:  # pragma: no cover - used when imported as scripts.device_s
     )
 
 
+try:
+    from scanner_outbox import ScannerOutbox, deliver_one
+except ImportError:  # pragma: no cover - imported as scripts.device_scanner
+    from scripts.scanner_outbox import ScannerOutbox, deliver_one
+
+
 def auth_headers(token: str | None) -> dict[str, str]:
     return {"X-Scanner-Token": token} if token else {}
 
@@ -44,6 +55,12 @@ def post_json(base_url: str, path: str, payload: dict, token: str | None = None,
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def get_capabilities(base_url: str, token: str | None = None) -> dict:
+    request = urllib.request.Request(f"{base_url.rstrip('/')}/scanner/capabilities", headers=auth_headers(token))
+    with urllib.request.urlopen(request, timeout=5) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -83,6 +100,8 @@ def parse_args() -> argparse.Namespace:
         "--state-file",
         help=f"Read mode/quantity/location from this JSON file before each scan, e.g. {DEFAULT_STATE_PATH}",
     )
+    parser.add_argument("--outbox-file", help="Enable nonblocking, durable scanning using this SQLite file (requires receipt-capable server)")
+    parser.add_argument("--outbox-status", action="store_true", help="Show outbox state and receipts needing review without sending")
     parser.add_argument("barcode", nargs="?", help="Barcode to send once; omit for scanner stdin loop")
     return parser.parse_args()
 
@@ -169,6 +188,9 @@ def scan_once(args: argparse.Namespace, barcode: str) -> int:
             print(f"Scanning {barcode.strip()} with {state.status()}", file=sys.stderr)
             print("BUSY: sending scan to server; ignore scanner input until Ready is shown.", file=sys.stderr)
         data = payload_from_state(args.device_id, barcode, state) if state else payload(args, barcode)
+        # Each physical scan gets a unique receipt; later transport retries must
+        # reuse this exact payload, never generate another UUID for the same scan.
+        data["request_id"] = str(uuid4())
         print_response(post_scan(args.server, data, token=args.token))
         try:
             post_heartbeat(args.server, heartbeat_payload(args), token=args.token)
@@ -184,10 +206,124 @@ def scan_once(args: argparse.Namespace, barcode: str) -> int:
     return 1
 
 
+def queue_delivery(args, outbox, report=None):
+    return deliver_one(outbox, lambda: get_capabilities(args.server, args.token),
+                       lambda data: post_scan(args.server, data, token=args.token),
+                       report or (lambda message: print(message, file=sys.stderr, flush=True)))
+
+
+def queued_scan(args, outbox: ScannerOutbox, barcode: str) -> bool:
+    if not barcode.strip():
+        return False
+    try:
+        # State and location are captured at scan time, not when the server returns.
+        if args.state_file:
+            # A missing or corrupted mode file must not silently turn "remove"
+            # into "add". The operator can restore the shared state and re-scan.
+            raw = json.loads(Path(args.state_file).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or raw.get("mode") not in {"add", "remove", "set"}:
+                raise ValueError("Invalid scanner mode")
+            if "quantity" not in raw:
+                raise ValueError("Missing quantity")
+            qty = float(raw["quantity"])
+            location = raw.get("location_id")
+            if location is not None and (type(location) is not int or location <= 0):
+                raise ValueError("Invalid location")
+            state = FileScannerState(mode=raw["mode"], quantity=qty, location_id=location, location_name=raw.get("location_name"))
+            data = payload_from_state(args.device_id, barcode, state)
+        else:
+            data = payload(args, barcode)
+        qty = float(data["quantity"])
+        if not math.isfinite(qty) or qty < 0 or (data["mode"] != "set" and qty <= 0):
+            raise ValueError("Invalid quantity")
+        receipt = outbox.enqueue(data)
+    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        print(f"NOT QUEUED: {barcode.strip()} ({type(exc).__name__}); check disk and scan again", file=sys.stderr, flush=True)
+        return False
+    print(f"QUEUED: {data['barcode']} {data['mode'].upper()} x{data['quantity']} @ {data.get('location_id', 'default')} ({receipt})", file=sys.stderr, flush=True)
+    return True
+
+
+def run_queued(args) -> int:
+    outbox = ScannerOutbox(args.outbox_file, server=args.server, device_id=args.device_id)
+    if args.outbox_status:
+        print(json.dumps({"counts": outbox.summary(), "review": outbox.review_receipts()}, indent=2))
+        return 0
+    if args.barcode:
+        if not queued_scan(args, outbox, args.barcode):
+            return 1
+        # Single-scan invocation persists first and attempts one delivery. The
+        # running station/next invocation handles anything still queued.
+        return 0 if queue_delivery(args, outbox) == "progress" else 1
+
+    stop = threading.Event()
+    wake = threading.Event()
+
+    def deliver_loop():
+        last_message = None
+
+        def report(message):
+            nonlocal last_message
+            if message != last_message or not message.startswith(("WAITING:", "PROCESSING:")):
+                print(message, file=sys.stderr, flush=True)
+            last_message = message
+
+        while not stop.is_set():
+            try:
+                outcome = queue_delivery(args, outbox, report)
+            except (OSError, sqlite3.Error) as exc:
+                report(f"WAITING: local outbox unavailable ({type(exc).__name__}); check disk")
+                outcome = "retry"
+            if outcome == "progress":
+                continue
+            if outcome == "blocked":
+                return
+            # Retrying only the stored UUID never repeats a new stock operation.
+            wake.wait(1 if outcome == "idle" else 5)
+            wake.clear()
+
+    def heartbeat_loop():
+        while not stop.is_set():
+            try:
+                post_heartbeat(args.server, heartbeat_payload(args), token=args.token)
+            except Exception:
+                print("Heartbeat unavailable; scans can still be queued", file=sys.stderr, flush=True)
+            stop.wait(30)
+
+    worker = threading.Thread(target=deliver_loop, daemon=True)
+    heartbeat = threading.Thread(target=heartbeat_loop, daemon=True)
+    worker.start()
+    heartbeat.start()
+    input_device = None
+    try:
+        detected = detect_scanner_candidate() if args.scanner_device == "auto" else None
+        input_device = choose_input_source(args, detected=detected)
+        print("Ready. Each scan is saved locally before delivery.", file=sys.stderr, flush=True)
+        for barcode in iter_barcode_scans(input_device) if input_device else sys.stdin:
+            if queued_scan(args, outbox, barcode):
+                wake.set()
+    except KeyboardInterrupt:
+        print("Stopped. Unsynced receipts remain in the outbox.", file=sys.stderr)
+    except OSError as exc:
+        print(open_device_error_message(input_device, exc) if input_device else str(exc), file=sys.stderr)
+        return 1
+    finally:
+        stop.set()
+        wake.set()
+        worker.join(timeout=1)
+        heartbeat.join(timeout=1)
+    return 0
+
+
 def main() -> int:
     args = parse_args()
     if args.list_input_devices:
         return list_input_devices()
+    if args.outbox_status and not args.outbox_file:
+        print("--outbox-status requires --outbox-file", file=sys.stderr)
+        return 2
+    if args.outbox_file:
+        return run_queued(args)
     if args.barcode:
         return scan_once(args, args.barcode)
 
