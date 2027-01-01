@@ -17,6 +17,7 @@ from app.models import LookupResult
 
 MAX_OUTPUT_BYTES = 65536
 LOCK = asyncio.Lock()
+STATUS_LOCK = asyncio.Lock()
 app = FastAPI(title="Private Codex product research worker", docs_url=None, redoc_url=None)
 
 
@@ -118,7 +119,9 @@ async def capture_process(command: list[str], workdir: Path, timeout: int, *, me
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        await process.wait()
+        # A full stdout pipe can otherwise keep the asyncio process transport
+        # paused after kill. Drain only the remaining buffered pipe data.
+        await process.communicate()
         raise
 
 
@@ -148,8 +151,11 @@ async def worker_status() -> dict[str, Any]:
     executable = shutil.which("codex", path="/usr/local/bin:/usr/bin:/bin")
     if not executable:
         return {"available": False, "auth": None}
-    with tempfile.TemporaryDirectory(prefix="grocy-status-") as temp:
-        available = await subscription_available(executable, Path(temp))
+    if STATUS_LOCK.locked():
+        raise HTTPException(429, "Login status check already running")
+    async with STATUS_LOCK:
+        with tempfile.TemporaryDirectory(prefix="grocy-status-") as temp:
+            available = await subscription_available(executable, Path(temp))
     return {"available": available, "auth": "chatgpt" if available else None}
 
 

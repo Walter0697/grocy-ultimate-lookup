@@ -86,7 +86,7 @@ def test_output_bounds_and_timeout_actual_subprocess(tmp_path):
     executable = "/usr/bin/python3"
     with pytest.raises(ValueError, match="exceeded limit"):
         asyncio.run(codex_worker.capture_process(
-            [executable, "-c", "import sys; sys.stdout.write('x'*70000)"], tmp_path, 2
+            [executable, "-c", "import sys; sys.stdout.write('x'*10000000)"], tmp_path, 2
         ))
     with pytest.raises(TimeoutError):
         asyncio.run(codex_worker.capture_process(
