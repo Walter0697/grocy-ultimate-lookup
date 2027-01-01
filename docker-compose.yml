@@ -21,4 +21,36 @@ services:
       retries: 3
     volumes:
       - ./data:/data
-      - ~/.codex/auth.json:/secrets/auth.json:ro
+    networks:
+      - default
+      - codex-link
+  codex-worker:
+    profiles: ["codex"]
+    build:
+      context: .
+      target: codex-worker
+    restart: unless-stopped
+    environment:
+      # Only the internal service token and non-secret model settings, not .env.
+      AGENT_SEARCH_WORKER_TOKEN: ${AGENT_SEARCH_WORKER_TOKEN:-}
+      AGENT_SEARCH_MODEL: ${AGENT_SEARCH_MODEL:-gpt-5.4-mini}
+      AGENT_SEARCH_TIMEOUT_SECONDS: ${AGENT_SEARCH_TIMEOUT_SECONDS:-180}
+    volumes:
+      - codex-home:/home/codex/.codex
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    networks:
+      - codex-link
+      - codex-egress
+    # No host port; the dedicated worker does not mount Grocy or Lookup data.
+
+networks:
+  codex-link:
+    internal: true
+  codex-egress:
+
+volumes:
+  codex-home:

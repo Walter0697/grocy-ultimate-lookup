@@ -285,6 +285,8 @@ class LookupOrchestrator:
 
     def retry_agent_search(self, barcode: str) -> dict | None:
         existing = self.agent_search.store.get_status(barcode)
+        if existing and existing["status"] in {"queued", "running"}:
+            return existing
         fallback = (
             LookupResult.model_validate(existing["fallback"])
             if existing and existing.get("fallback")

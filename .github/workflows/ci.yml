@@ -64,3 +64,14 @@ jobs:
 
       - name: Build image
         run: docker build -t grocy-ultimate-lookup:ci .
+
+
+      - name: Build optional Codex worker image
+        run: docker build --target codex-worker -t grocy-codex-worker:ci .
+
+      - name: Smoke-test worker image without auth or network
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            -v /home/codex/.codex grocy-codex-worker:ci \
+            sh -ec 'test "$(id -u)" != 0 && test -w "$CODEX_HOME" && codex --version'
