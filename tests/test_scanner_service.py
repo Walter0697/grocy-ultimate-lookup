@@ -353,6 +353,43 @@ def test_request_catalog_image_review_reuses_existing_open_review(tmp_path) -> N
     assert len(scanner.store.list(status="pending")) == 1
 
 
+def test_catalog_photo_reopens_ready_variant_without_touching_stock(tmp_path) -> None:
+    grocy = EditableGrocy(editable_details())
+    lookup = FakeLookup(LookupResponse(barcode="123456", found=False))
+    scanner = service(tmp_path, grocy, lookup)
+    first = scanner.request_catalog_image_review(barcode="123456", product_name="Apple", variant_id="apple-red")
+    result = run(scanner.attach_image_to_event(
+        first["event_id"], "http://lookup.test/uploaded-images/apple.jpg",
+        source="web_review_upload", pending_photo_only=True,
+    ))
+    assert result["status"] == "dismissed"
+    reopened = scanner.request_catalog_image_review(barcode="123456", product_name="Apple", variant_id="apple-red")
+    assert reopened["event_id"] == first["event_id"]
+    assert reopened["image_url"] == "http://lookup.test/uploaded-images/apple.jpg"
+    other = scanner.request_catalog_image_review(barcode="123456", product_name="Apple", variant_id="apple-green")
+    assert other["event_id"] != first["event_id"]
+    assert other["image_url"] is None
+    assert grocy.updated == []
+    assert grocy.operations == []
+
+
+def test_duplicate_catalog_photo_confirmation_only_one_wins(tmp_path) -> None:
+    from app.scanner_service import PhotoReviewConflict
+    grocy = EditableGrocy(editable_details())
+    scanner = service(tmp_path, grocy, FakeLookup(LookupResponse(barcode="123456", found=False)))
+    event = scanner.request_catalog_image_review(barcode="123456", product_name="Apple", variant_id="apple")
+    async def concurrent():
+        return await asyncio.gather(*(
+            scanner.attach_image_to_event(event["event_id"], f"http://lookup.test/uploaded-images/{name}.jpg",
+                                          source="web_review_upload", pending_photo_only=True)
+            for name in ("first", "second")
+        ), return_exceptions=True)
+    results = run(concurrent())
+    assert sum(isinstance(result, PhotoReviewConflict) for result in results) == 1
+    assert grocy.operations == []
+    assert grocy.updated == []
+
+
 def test_attach_catalog_image_review_does_not_update_grocy(tmp_path) -> None:
     grocy = EditableGrocy(editable_details())
     lookup = FakeLookup(LookupResponse(barcode="123456", found=False))
@@ -403,6 +440,32 @@ def test_attach_image_to_existing_product_review_updates_product_and_history(tmp
     assert history.items[0].source == "telegram_review_upload"
     assert history.items[0].related_event_id == event["event_id"]
     assert history.items[0].after["image_url"] == "http://lookup.test/uploaded-images/new-image.jpg"
+
+
+def test_web_photo_review_only_updates_product_image(tmp_path) -> None:
+    from app.scanner_service import PhotoReviewConflict
+    grocy = EditableGrocy(editable_details(image_url="https://old.example/product.jpg"))
+    lookup = FakeLookup(LookupResponse(barcode="123456", found=False))
+    scanner = service(tmp_path, grocy, lookup)
+    event = run(scanner.request_image_review(7))
+    updated = run(scanner.attach_image_to_event(
+        event["event_id"], "http://lookup.test/uploaded-images/new.jpg",
+        source="web_review_upload", pending_photo_only=True,
+    ))
+    assert updated["status"] == "dismissed"
+    assert scanner.history_store.list(limit=1).items[0].source == "web_review_upload"
+    assert len(grocy.updated) == 1
+    assert grocy.operations == []
+    assert grocy.product["stock_amount"] == 2
+    # Ordinary scan events are not eligible for the web photo-review endpoint.
+    scan, _ = scanner.store.create(ScanEventRequest(event_id="ordinary", device_id="fixture", barcode="123456", mode="add", quantity=1))
+    try:
+        scanner.require_pending_photo_review(scan["event_id"])
+    except PhotoReviewConflict:
+        pass
+    else:
+        raise AssertionError("ordinary stock scan accepted as photo review")
+    assert len(grocy.updated) == 1
 
 
 def test_attach_image_to_event_exports_original_uploaded_image_when_grocy_rewrites_url(tmp_path) -> None:
@@ -1846,3 +1909,138 @@ def test_backfill_product_snapshot_updates_applied_events_by_product_id_and_barc
     assert pending_match["product_id"] == 7
     assert pending_match["product_name"] == "Old Name"
     assert pending_match["image_url"] == "https://old.example/3.jpg"
+
+
+def test_device_receipt_replay_conflict_and_distinct_physical_scans(tmp_path) -> None:
+    from uuid import uuid4
+    from app.scanner_service import DeviceScanConflict
+
+    grocy = FakeGrocy(details())
+    scanner = service(tmp_path, grocy, FakeLookup(LookupResponse(barcode="123456", found=False)))
+    scan = DeviceScanRequest(device_id="kitchen-pi", barcode="123456", request_id=uuid4(), location_id=2)
+    first = run(scanner.process_device_scan(scan))
+    second = run(scanner.process_device_scan(scan))
+    assert first == second
+    assert first["request_id"] == scan.request_id
+    assert len(first["event_id"]) <= 120
+    assert len(grocy.operations) == 1
+    for changes in ({"barcode": "54321"}, {"quantity": 2}, {"mode": "remove"}, {"location_id": 3}):
+        with pytest.raises(DeviceScanConflict):
+            run(scanner.process_device_scan(scan.model_copy(update=changes)))
+    assert len(grocy.operations) == 1
+    # Identical items scanned separately must count separately.
+    third = run(scanner.process_device_scan(scan.model_copy(update={"request_id": uuid4()})))
+    assert third["event_id"] != first["event_id"]
+    assert len(grocy.operations) == 2
+    another = run(scanner.process_device_scan(scan.model_copy(update={"device_id": "kitchen-pi-2"})))
+    assert another["event_id"] != first["event_id"]
+    assert len(grocy.operations) == 3
+
+
+def test_device_receipt_processing_replay_is_not_stock_failure(tmp_path) -> None:
+    from uuid import uuid4
+
+    class SlowGrocy(FakeGrocy):
+        async def find_product_by_barcode(self, barcode):
+            self.entered.set()
+            await self.release.wait()
+            return self.product
+
+    async def scenario():
+        grocy = SlowGrocy(details())
+        grocy.entered = asyncio.Event()
+        grocy.release = asyncio.Event()
+        scanner = service(tmp_path, grocy, FakeLookup(LookupResponse(barcode="123456", found=False)))
+        scan = DeviceScanRequest(device_id="kitchen-pi", barcode="123456", request_id=uuid4())
+        first_task = asyncio.create_task(scanner.process_device_scan(scan))
+        await asyncio.wait_for(grocy.entered.wait(), 2)
+        pending = await scanner.process_device_scan(scan)
+        assert pending["status"] == "processing"
+        assert "still processing" in pending["message"]
+        assert not scanner.store.delete(pending["event_id"])
+        grocy.release.set()
+        first = await first_task
+        assert first["status"] == "applied"
+        assert await scanner.process_device_scan(scan) == first
+        assert len(grocy.operations) == 1
+
+    run(scenario())
+
+
+def test_dismissed_device_receipt_does_not_reapply(tmp_path) -> None:
+    from uuid import uuid4
+    grocy = FakeGrocy(details())
+    scanner = service(tmp_path, grocy, FakeLookup(LookupResponse(barcode="123456", found=False)))
+    scan = DeviceScanRequest(device_id="kitchen-pi", barcode="123456", request_id=uuid4())
+    result = run(scanner.process_device_scan(scan))
+    assert scanner.store.delete(result["event_id"])
+    retry = run(scanner.process_device_scan(scan))
+    assert retry["status"] == "dismissed"
+    assert scanner.store.dashboard_page().total == 0
+    assert len(grocy.operations) == 1
+
+
+def test_device_receipt_preserves_unknown_scan_after_restart(tmp_path) -> None:
+    from uuid import uuid4
+    grocy = FakeGrocy()
+    lookup = FakeLookup(LookupResponse(barcode="123456", found=False))
+    scan = DeviceScanRequest(device_id="kitchen-pi", barcode="123456", request_id=uuid4())
+    first = run(service(tmp_path, grocy, lookup).process_device_scan(scan))
+    second = run(service(tmp_path, grocy, lookup).process_device_scan(scan))
+    assert first == second
+    assert first["status"] == "pending"
+    assert len(lookup.calls) == 1
+    assert grocy.operations == []
+
+
+def test_real_scanner_http_route_replays_and_rejects_conflicts(tmp_path, monkeypatch) -> None:
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from app import main
+    grocy = FakeGrocy(details())
+    monkeypatch.setattr(main, "scanner", service(tmp_path, grocy, FakeLookup(LookupResponse(barcode="123456", found=False))))
+    monkeypatch.setattr(main.settings, "scanner_device_tokens", "kitchen-pi:secret-token")
+    client = TestClient(main.app)
+    data = {"device_id":"kitchen-pi", "barcode":"123456", "request_id":str(uuid4())}
+    headers = {"X-Scanner-Token":"secret-token"}
+    assert client.post("/scanner/scan", json=data).status_code == 401
+    first = client.post("/scanner/scan", json=data, headers=headers)
+    assert first.status_code == 200, first.text
+    assert first.json()["request_id"] == data["request_id"]
+    assert client.post("/scanner/scan", json=data, headers=headers).json() == first.json()
+    assert client.post("/scanner/scan", json={**data, "quantity":2}, headers=headers).status_code == 409
+    assert client.post("/scanner/scan", json={**data, "request_id":"invalid"}, headers=headers).status_code == 422
+    assert len(grocy.operations) == 1
+
+
+def test_outbox_end_to_end_authenticated_route_lost_response(tmp_path, monkeypatch):
+    from app import main
+    from fastapi.testclient import TestClient
+    from scripts.scanner_outbox import ScannerOutbox, deliver_one
+    grocy = FakeGrocy(details())
+    monkeypatch.setattr(main, 'scanner', service(tmp_path, grocy, FakeLookup(LookupResponse(barcode='123456', found=False))))
+    monkeypatch.setattr(main.settings, 'scanner_device_tokens', 'kitchen-pi:secret-token')
+    client = TestClient(main.app)
+    headers = {'X-Scanner-Token':'secret-token'}
+    path = tmp_path/'outbox.sqlite3'
+    q = ScannerOutbox(path, server='http://testserver', device_id='kitchen-pi')
+    ids = [q.enqueue(dict(device_id='kitchen-pi', barcode='123456', mode='add' if i < 10 else 'remove', quantity=1, location_id=2 if i < 10 else 4)) for i in range(20)]
+    dropped = False
+    def send(data):
+        nonlocal dropped
+        response = client.post('/scanner/scan', json=data, headers=headers)
+        assert response.status_code == 200, response.text
+        if not dropped:
+            dropped = True
+            raise TimeoutError('client lost actual API response')
+        return response.json()
+    caps = lambda: client.get('/scanner/capabilities').json()
+    assert deliver_one(q,caps,send) == 'retry'
+    assert len(grocy.operations) == 1
+    q = ScannerOutbox(path, server='http://testserver', device_id='kitchen-pi')
+    for _ in ids:
+        assert deliver_one(q,caps,send) == 'progress'
+    assert q.summary() == {'applied':20}
+    assert len(grocy.operations) == 20
+    assert [op[1].mode for op in grocy.operations] == ['add']*10 + ['remove']*10
+    assert [op[1].location_id for op in grocy.operations] == [2]*10 + [4]*10

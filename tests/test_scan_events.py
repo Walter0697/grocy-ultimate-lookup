@@ -98,3 +98,22 @@ def test_dashboard_page_applies_filter_pagination_and_counts(tmp_path) -> None:
     assert len(page.items) == 1
     assert page.items[0]["event_id"] in {"event-2", "event-3"}
     assert page.counts == {"all": 3, "review": 2, "applied": 1, "failed": 1}
+
+
+def test_concurrent_receipt_claim_creates_once(tmp_path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    store = ScanEventStore(str(tmp_path / "events.sqlite3"))
+    event = ScanEventRequest(event_id="shared-event", device_id="scanner", barcode="0123", mode="add", quantity=1)
+    barrier = Barrier(8)
+
+    def claim(_):
+        barrier.wait(timeout=5)
+        return store.create(event)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(claim, range(8)))
+    assert sum(created for _, created in results) == 1
+    assert all(row["event_id"] == "shared-event" for row, _ in results)
+    assert len(store.list()) == 1

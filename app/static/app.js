@@ -34,7 +34,7 @@ function toast(message) {
 function bindBackdropClose(dialog, onClose) {
   if (!dialog) return;
   dialog.addEventListener("click", event => {
-    if (event.target === dialog) {
+    if (event.target === dialog && !dialog.querySelector('[data-photo-busy="1"]')) {
       dialog.close();
       onClose?.();
     }
@@ -44,6 +44,8 @@ function setQuickScanBusy(busy) {
   const form = $("#quick-scan");
   form.classList.toggle("busy", busy);
   form.querySelector("input").disabled = busy;
+  form.querySelector("button[type=submit]").disabled = busy;
+  form.querySelector("#open-camera-scan").disabled = busy;
 }
 function setButtonBusy(button, busy, label) {
   if (!button) return;
@@ -58,28 +60,119 @@ function imageContainerForForm(form) {
   if (form.classList.contains("review-form")) return $(".drawer-image");
   return null;
 }
+function photoPickerMarkup({overwrite = false} = {}) {
+  return `<div class="photo-picker">
+    <div class="photo-picker-actions">
+      <label class="photo-picker-control"><span>Take photo</span><input type="file" name="image_camera" data-photo-input accept="image/jpeg,image/png,image/webp,image/gif" capture="environment" aria-label="Take photo"></label>
+      <label class="photo-picker-control"><span>Choose image</span><input type="file" name="image_upload" data-photo-input accept="image/jpeg,image/png,image/webp,image/gif" aria-label="Choose image"></label>
+    </div>
+    ${overwrite ? '<label class="inline-option"><input type="checkbox" name="overwrite_image" checked> Use uploaded image</label>' : ''}
+    <p class="photo-picker-status" role="status" aria-live="polite">JPEG, PNG, WebP or GIF · up to 8 MB</p>
+  </div>`;
+}
+function photoFileError(file) {
+  if (!["image/jpeg", "image/png", "image/webp", "image/gif"].includes(file.type)) return "Choose a JPEG, PNG, WebP or GIF image.";
+  if (!file.size) return "The image is empty. Choose another file.";
+  if (file.size > 8 * 1024 * 1024) return "Image must be 8 MB or smaller.";
+  return "";
+}
+function photoStatus(form, message, isError = false) {
+  const status = form.querySelector(".photo-picker-status");
+  status.textContent = message;
+  status.classList.toggle("photo-picker-error", isError);
+}
+function setPhotoBusy(form, busy) {
+  form.dataset.photoBusy = busy ? "1" : "";
+  form.querySelectorAll("[data-photo-input]").forEach(node => { node.disabled = busy; });
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = busy;
+}
+function setImagePreview(form, src) {
+  const container = imageContainerForForm(form);
+  if (container) container.innerHTML = `<img src="${escapeHtml(src)}" alt="Selected product photo">`;
+}
+function selectedPhotoFile(form) {
+  return Array.from(form.querySelectorAll("[data-photo-input]")).find(node => node.files?.length)?.files[0];
+}
+function selectReviewPhoto(input) {
+  const form = input.closest("form");
+  const file = input.files?.[0];
+  if (!file || form.dataset.photoBusy) return;
+  // A cancelled picker must not erase a previously selected file.
+  form.querySelectorAll("[data-photo-input]").forEach(node => { if (node !== input) node.value = ""; });
+  if (form.dataset.photoPreview) URL.revokeObjectURL(form.dataset.photoPreview);
+  delete form.dataset.photoPreview;
+  const error = photoFileError(file);
+  const button = form.querySelector('button[type="submit"]');
+  if (error) {
+    input.value = "";
+    button.disabled = true;
+    form.querySelector(".selected-photo-preview").hidden = true;
+    photoStatus(form, error, true);
+    return;
+  }
+  form.dataset.photoPreview = URL.createObjectURL(file);
+  const preview = form.querySelector(".selected-photo-preview");
+  preview.querySelector("img").src = form.dataset.photoPreview;
+  preview.hidden = false;
+  button.disabled = false;
+  photoStatus(form, `${file.name} · Ready to save`);
+}
+async function saveReviewPhoto(form) {
+  if (form.dataset.photoBusy) return;
+  const file = selectedPhotoFile(form);
+  if (!file) return photoStatus(form, "Choose a photo before saving.", true);
+  const error = photoFileError(file);
+  if (error) return photoStatus(form, error, true);
+  const body = new FormData();
+  body.append("file", file);
+  setPhotoBusy(form, true);
+  photoStatus(form, "Saving photo…");
+  const button = form.querySelector('button[type="submit"]');
+  setButtonBusy(button, true, "Saving photo…");
+  try {
+    await api(`/dashboard/photo-reviews/${encodeURIComponent(form.dataset.event)}/image`, { method: "POST", body }, false);
+    closeReviewDialog();
+    await load();
+    toast("Photo saved. No stock quantity changed.");
+  } catch (error) {
+    photoStatus(form, error.message, true);
+  } finally {
+    setPhotoBusy(form, false);
+    setButtonBusy(button, false);
+  }
+}
 async function uploadProductImage(input) {
   const file = input.files?.[0];
   if (!file) return;
   const form = input.closest("form");
+  if (form.matches("#photo-review-form")) return selectReviewPhoto(input);
+  if (form.dataset.photoBusy) return;
+  const error = photoFileError(file);
+  if (error) {
+    input.value = "";
+    return photoStatus(form, error, true);
+  }
   const imageUrlInput = form.querySelector('input[name="image_url"]');
-  const overwrite = form.querySelector('input[name="overwrite_image"]')?.checked ?? true;
   const body = new FormData();
   body.append("file", file);
-  input.disabled = true;
+  setPhotoBusy(form, true);
+  photoStatus(form, "Uploading photo…");
   try {
     const uploaded = await api("/product-image-uploads", { method: "POST", body }, false);
-    input.dataset.uploadedImageUrl = uploaded.image_url;
-    input.dataset.uploadedPreviewUrl = uploaded.preview_url;
-    if (overwrite) {
+    if (!form.isConnected || !form.closest("dialog")?.open) return;
+    form.dataset.uploadedImageUrl = uploaded.image_url;
+    form.dataset.uploadedPreviewUrl = uploaded.preview_url;
+    if (form.querySelector('input[name="overwrite_image"]')?.checked ?? true) {
       imageUrlInput.value = uploaded.image_url;
-      const container = imageContainerForForm(form);
-      if (container) container.innerHTML = `<img src="${escapeHtml(uploaded.preview_url)}" alt="">`;
+      setImagePreview(form, uploaded.preview_url);
+      photoStatus(form, `${file.name} · Uploaded; confirm to save changes.`);
+    } else {
+      photoStatus(form, "Image uploaded. Check Use uploaded image to apply it.");
     }
-    toast(overwrite ? "Image uploaded and selected." : "Image uploaded. Check Use uploaded image to apply it.");
   }
-  catch (error) { toast(error.message); }
-  finally { input.disabled = false; }
+  catch (error) { photoStatus(form, error.message, true); }
+  finally { setPhotoBusy(form, false); input.value = ""; }
 }
 function isLoading(event) { return event.status === "processing"; }
 function isDismissed(event) { return event.status === "dismissed"; }
@@ -197,21 +290,27 @@ function relativeTime(value) {
 }
 function scannerStatusLine(device) {
   const location = device.location_name || options.locations.find(x => x.id === device.location_id)?.name || "Product default";
-  const state = [device.mode?.toUpperCase(), device.quantity != null ? `x${device.quantity}` : "", location].filter(Boolean).join(" ");
+  const state = [device.mode?.toUpperCase(), device.quantity != null ? `×${device.quantity}` : ""].filter(Boolean).join(" ");
   return `<article class="scanner-device ${device.online ? "online-device" : "offline-device"}">
-    <span><i></i>${escapeHtml(device.device_id)}</span>
-    <b>${device.online ? "Online" : "Offline"}</b>
-    <em>${escapeHtml(state || "No state reported")}</em>
-    <small>${escapeHtml(relativeTime(device.last_seen))}${device.version ? ` · ${escapeHtml(device.version)}` : ""}</small>
+    <header class="station-device-header"><span><i></i>${escapeHtml(device.device_id)}</span><b>${device.online ? "Online" : "Offline"}</b></header>
+    <div class="station-location"><small>${device.online ? "Reported location" : "Last reported location"}</small><strong>${escapeHtml(location)}</strong></div>
+    <footer class="station-device-meta"><span>${escapeHtml(state || "No mode reported")}</span><small>${escapeHtml(relativeTime(device.last_seen))}${device.version ? ` · ${escapeHtml(device.version)}` : ""}</small></footer>
   </article>`;
 }
 function renderScannerStatus() {
   const devices = options.scanner_devices || [];
   const node = $("#scanner-status");
+  const panel = $("#scanner-station");
+  panel.hidden = devices.length === 0;
   if (!devices.length) {
-    node.innerHTML = `<div class="scanner-empty">No scanner clients have checked in yet.</div>`;
+    node.replaceChildren();
+    $("#station-summary-status").textContent = "";
     return;
   }
+  const online = devices.filter(device => device.online);
+  const locations = [...new Set(online.map(device => device.location_name || options.locations.find(x => x.id === device.location_id)?.name).filter(Boolean))];
+  const location = locations.length === 1 ? `Reported: ${locations[0]}` : locations.length > 1 ? "Different reported locations" : "";
+  $("#station-summary-status").textContent = [`${devices.length} device${devices.length === 1 ? "" : "s"} · ${online.length} online`, location].filter(Boolean).join(" · ");
   node.innerHTML = devices.map(scannerStatusLine).join("");
 }
 function productById(productId) {
@@ -244,11 +343,11 @@ function productEditDialog(product, event) {
       <label>Brand<input name="brand" value="${escapeHtml(product.brand || "")}"></label>
       <label>Package quantity<input name="quantity" value="${escapeHtml(product.quantity || "")}"></label>
       <label>Image URL<input name="image_url" value="${escapeHtml(product.image_url || "")}"></label>
-      <div class="image-upload-row"><label>Upload image<input type="file" name="image_upload" accept="image/*"></label><label class="inline-option"><input type="checkbox" name="overwrite_image" checked> Use uploaded image</label></div>
+      ${photoPickerMarkup({overwrite: true})}
       <label>Description<textarea name="description">${escapeHtml(product.description || "")}</textarea></label>
       <div class="form-pair"><label>Default location<select name="location_id">${locationOptions}</select></label><span></span></div>
       ${conversionRow(stockUnitOptions, purchaseUnitOptions, product.qu_factor_purchase_to_stock || 1)}
-      <div class="review-dialog-actions"><button type="submit">Save product</button><button type="button" class="secondary request-image-review">Request external image</button></div>
+      <div class="review-dialog-actions"><button type="submit">Save product</button><button type="button" class="secondary request-image-review">Request photo review</button></div>
     </form>`;
 }
 function openProductEditDialog(productId, eventId = null) {
@@ -269,7 +368,7 @@ function card(event, index) {
       <h2>${escapeHtml(title(event))}</h2>
       ${result?.alternate_names ? Object.entries(result.alternate_names).slice(0, 1).map(([lang, name]) => `<p class="alternate">${escapeHtml(lang.toUpperCase())}: ${escapeHtml(name)}</p>`).join("") : ""}
       <p>${subtitle(event) || escapeHtml(event.barcode)}</p>${event.error ? `<p class="error">${escapeHtml(event.error)}</p>` : ""}
-      ${review && !isLoading(event) ? `<button class="review-button">Review details</button>` : ""}</div></article>`;
+      ${review && !isLoading(event) ? `<button class="review-button">${["image_update", "catalog_image"].includes(event.review_kind) ? "Add photo" : "Review details"}</button>` : ""}</div></article>`;
 }
 function render() {
   const visible = events;
@@ -283,20 +382,26 @@ function updateDashboardPagination() {
   const start = dashboardState.total === 0 ? 0 : dashboardState.offset + 1;
   const end = Math.min(dashboardState.offset + dashboardState.limit, dashboardState.total);
   $("#dashboard-page-status").textContent = dashboardState.total ? `${start}-${end} of ${dashboardState.total}` : "0 results";
+  $("#dashboard-prev").hidden = dashboardState.total <= dashboardState.limit;
+  $("#dashboard-next").hidden = dashboardState.total <= dashboardState.limit;
   $("#dashboard-prev").disabled = dashboardState.offset === 0;
   $("#dashboard-next").disabled = dashboardState.offset + dashboardState.limit >= dashboardState.total;
 }
 function imageReviewForm(event) {
   const catalogImage = event.review_kind === "catalog_image";
-  const waitingCopy = catalogImage
-    ? "Waiting for a catalog photo from an external client. Grocy is updated when stock is confirmed from Items."
-    : "Waiting for a photo upload from an external client.";
+  const help = catalogImage
+    ? "Save the photo here, then confirm the item's stock separately on Items."
+    : "Save a new product photo in Grocy. This does not change stock quantity.";
   const kicker = catalogImage ? "CATALOG IMAGE" : "IMAGE REVIEW";
-  return `<div class="drawer-image">${image(event)}<span class="drawer-badge ${operationClass(event)}">${escapeHtml(operationBadge(event))}</span></div>
-    <p class="drawer-kicker">${kicker} · ${escapeHtml(event.barcode)}</p><h2>${escapeHtml(event.product_name || "Product review")}</h2>
-    <p class="drawer-operation">${waitingCopy}</p>
-    <div class="review-dialog-actions">${event.product_id ? `<button type="button" class="secondary open-product-editor" data-product-id="${escapeHtml(event.product_id)}">Open product editor</button>` : ""}<button type="button" class="secondary danger dialog-delete-action delete-event" data-event="${escapeHtml(event.event_id)}">Dismiss from review</button></div>
-    <form method="dialog" class="review-form"><label>Current image URL<input value="${escapeHtml(event.image_url || "")}" readonly></label><button type="submit">Close</button></form>`;
+  return `<div class="photo-review-heading"><p class="drawer-kicker">${kicker} · ${escapeHtml(event.barcode)}</p><h2>${escapeHtml(event.product_name || "Product review")}</h2>
+    <p class="drawer-operation">${help}</p></div>
+    ${event.image_url ? `<div class="drawer-image photo-review-existing">${image(event)}</div>` : '<p class="photo-review-missing">No existing product photo</p>'}
+    <form id="photo-review-form" class="review-form" data-event="${escapeHtml(event.event_id)}">
+      ${photoPickerMarkup()}
+      <div class="selected-photo-preview" hidden><p class="drawer-kicker">NEW PHOTO</p><img alt="Preview of the new product photo"></div>
+      <button type="submit" disabled>Save photo</button>
+    </form>
+    <div class="review-dialog-actions">${event.product_id ? `<button type="button" class="secondary open-product-editor" data-product-id="${escapeHtml(event.product_id)}">Open product editor</button>` : ""}<button type="button" class="secondary danger dialog-delete-action delete-event" data-event="${escapeHtml(event.event_id)}">Dismiss from review</button></div>`;
 }
 function reviewForm(event) {
   if (event.review_kind === "image_update" || event.review_kind === "catalog_image") return imageReviewForm(event);
@@ -314,7 +419,7 @@ function reviewForm(event) {
     ${topActions}
     <form class="review-form" data-event="${escapeHtml(event.event_id)}"><label>Product name<input name="name" value="${escapeHtml(event.product_name || "")}" required></label>
       <label>Brand<input name="brand" value="${escapeHtml(result.brand || "")}"></label><label>Package quantity<input name="quantity" value="${escapeHtml(result.quantity || "")}"></label>
-      <label>Image URL<input name="image_url" value="${escapeHtml(event.image_url || "")}"></label><div class="image-upload-row"><label>Upload image<input type="file" name="image_upload" accept="image/*"></label><label class="inline-option"><input type="checkbox" name="overwrite_image" checked> Use uploaded image</label></div><label>Description<textarea name="description">${escapeHtml(description)}</textarea></label>
+      <label>Image URL<input name="image_url" value="${escapeHtml(event.image_url || "")}"></label>${photoPickerMarkup({overwrite: true})}<label>Description<textarea name="description">${escapeHtml(description)}</textarea></label>
       <div class="form-pair"><label>Location<select name="location_id">${locations}</select></label><span></span></div>${conversionRow(units)}
       <button type="submit">Create in Grocy + apply scan</button>${event.status !== "failed" ? `<button type="button" class="secondary refresh-event">Refresh lookup</button>` : ""}<button type="button" class="secondary danger delete-event">Dismiss from review</button></form>`;
 }
@@ -373,7 +478,7 @@ function previewDialog(preview) {
   const productFields = previewNeedsProductConfirmation(preview)
     ? `<fieldset class="product-edit-fields"><legend>Product</legend><label>Product name<input name="name" value="${escapeHtml(product.name || "")}" required></label>
         <label>Brand<input name="brand" value="${escapeHtml(product.brand || "")}"></label><label>Package quantity<input name="package_quantity" value="${escapeHtml(product.quantity || product.size || "")}"></label>
-        <label>Image URL<input name="image_url" value="${escapeHtml(product.image_url || "")}"></label><div class="image-upload-row"><label>Upload image<input type="file" name="image_upload" accept="image/*"></label><label class="inline-option"><input type="checkbox" name="overwrite_image" checked> Use uploaded image</label></div><label>Description<textarea name="description">${escapeHtml(previewDescription(preview, product))}</textarea></label>
+        <label>Image URL<input name="image_url" value="${escapeHtml(product.image_url || "")}"></label>${photoPickerMarkup({overwrite: true})}<label>Description<textarea name="description">${escapeHtml(previewDescription(preview, product))}</textarea></label>
       <div class="form-pair"><label>Default location<select name="product_location_id" required>${locationOptions}</select></label><span></span></div>${conversionRow(unitOptions)}</fieldset>`
     : `<p class="current-stock">Existing Grocy units and conversion will be used for this scan.</p>`;
   return `<div class="preview-photo">${previewImage(product)}</div><p class="drawer-kicker">${escapeHtml(source)}</p><h2>${escapeHtml(product.name || "Unknown product")}</h2>
@@ -403,6 +508,11 @@ bindBackdropClose($("#product-edit-dialog"), () => {
 bindBackdropClose($("#review-dialog"), () => {
   $("#quick-scan input").focus();
 });
+function updateGrocyStatus(reachable) {
+  const status = $("#grocy-status");
+  status.dataset.reachable = reachable ? "yes" : "unknown";
+  status.querySelector("span").textContent = reachable ? "Grocy reachable" : "Grocy status unknown";
+}
 async function load() {
   try {
     const params = new URLSearchParams({
@@ -411,6 +521,7 @@ async function load() {
       offset: String(dashboardState.offset),
     });
     const [nextEventPage, nextOptions] = await Promise.all([api(`/scan-events?${params.toString()}`), api("/dashboard/options")]);
+    updateGrocyStatus(true);
     let nextProducts = products;
     try {
       nextProducts = await api("/dashboard/products");
@@ -441,13 +552,14 @@ async function load() {
     dashboardSignature = nextSignature;
     render();
   }
-  catch (error) { toast(error.message); }
+  catch (error) { updateGrocyStatus(false); toast(error.message); }
 }
 $("#quick-scan").addEventListener("submit", async event => {
   event.preventDefault(); const barcode = new FormData(event.target).get("barcode").trim();
+  if (!barcode || event.target.classList.contains("busy")) return;
   setQuickScanBusy(true);
-  try { openScanDialog(await api(`/scan-preview/${encodeURIComponent(barcode)}`)); event.target.barcode.value = ""; }
-  catch (error) { toast(error.message); }
+  try { openScanDialog(await api(`/scan-preview/${encodeURIComponent(barcode)}`)); event.target.barcode.value = ""; $("#barcode-scan-status").textContent = ""; }
+  catch (error) { $("#barcode-scan-status").textContent = "Lookup failed. Correct the barcode or try again."; toast(error.message); }
   finally { setQuickScanBusy(false); }
 });
 document.addEventListener("click", async event => {
@@ -468,9 +580,13 @@ document.addEventListener("click", async event => {
       return;
     }
   }
-  if (event.target.matches("#close-scan-dialog")) { $("#scan-dialog").close(); return $("#quick-scan input").focus(); }
-  if (event.target.matches("#close-product-edit-dialog")) { $("#product-edit-dialog").close(); activeProduct = null; activeProductEvent = null; return $("#quick-scan input").focus(); }
-  if (event.target.matches("#close-review-dialog")) return closeReviewDialog();
+  if (event.target.matches("#close-scan-dialog")) { if ($("#scan-dialog").querySelector('[data-photo-busy="1"]')) return; $("#scan-dialog").close(); return $("#quick-scan input").focus(); }
+  if (event.target.matches("#close-product-edit-dialog")) { if ($("#product-edit-dialog").querySelector('[data-photo-busy="1"]')) return; $("#product-edit-dialog").close(); activeProduct = null; activeProductEvent = null; return $("#quick-scan input").focus(); }
+  if (event.target.matches("#close-review-dialog")) {
+    if ($("#review-dialog").querySelector('[data-photo-busy="1"]')) return;
+    return closeReviewDialog();
+  }
+  if (event.target.closest("#review-dialog")?.querySelector('[data-photo-busy="1"]')) return;
   if (event.target.matches(".open-product-editor")) {
     const productId = event.target.dataset.productId;
     $("#review-dialog").close();
@@ -484,7 +600,7 @@ document.addEventListener("click", async event => {
       activeProduct = null;
       activeProductEvent = null;
       await load();
-      toast("Added to Needs review for external image upload.");
+      toast("Added to Needs review. Open the card to take or upload a photo.");
       return $("#quick-scan input").focus();
     } catch (error) { toast(error.message); }
   }
@@ -514,17 +630,23 @@ document.addEventListener("input", event => {
   }
 });
 document.addEventListener("change", event => {
-  if (event.target.matches('input[name="image_upload"]')) return uploadProductImage(event.target);
+  if (event.target.matches("[data-photo-input]")) return uploadProductImage(event.target);
   if (event.target.matches('input[name="overwrite_image"]') && event.target.checked) {
     const form = event.target.closest("form");
-    const upload = form.querySelector('input[name="image_upload"]');
-    if (!upload?.dataset.uploadedImageUrl) return;
-    form.querySelector('input[name="image_url"]').value = upload.dataset.uploadedImageUrl;
-    const container = imageContainerForForm(form);
-    if (container) container.innerHTML = `<img src="${escapeHtml(upload.dataset.uploadedPreviewUrl)}" alt="">`;
+    if (!form.dataset.uploadedImageUrl) return;
+    form.querySelector('input[name="image_url"]').value = form.dataset.uploadedImageUrl;
+    setImagePreview(form, form.dataset.uploadedPreviewUrl);
   }
 });
 document.addEventListener("submit", async event => {
+  if (event.target.dataset.photoBusy) {
+    event.preventDefault();
+    return;
+  }
+  if (event.target.matches("#photo-review-form")) {
+    event.preventDefault();
+    return saveReviewPhoto(event.target);
+  }
   if (event.target.matches("#preview-confirm-form")) {
     event.preventDefault();
     const { mode, quantity, location_id } = StockConfirm.readValues(event.target);
@@ -591,10 +713,25 @@ document.addEventListener("submit", async event => {
     finally { setButtonBusy(button, false); }
     return;
   }
-  if (!event.target.matches(".review-form")) return;
+  if (!event.target.matches(".review-form[data-event]")) return;
   event.preventDefault(); const data = Object.fromEntries(new FormData(event.target)); data.location_id = Number(data.location_id); data.qu_id_stock = Number(data.qu_id_stock); data.qu_id_purchase = Number(data.qu_id_purchase); data.qu_factor_purchase_to_stock = Number(data.qu_factor_purchase_to_stock || "1"); data.catalog_contribution = reviewIsManualContribution(events.find(x => x.event_id === event.target.dataset.event)); if (!data.image_url) delete data.image_url;
   const button = event.target.querySelector('button[type="submit"]'); setButtonBusy(button, true, "Adding to Grocy...");
   try { await api(`/scan-events/${event.target.dataset.event}/confirm`, { method: "POST", body: JSON.stringify(data) }); closeReviewDialog(); await load(); } catch (error) { toast(error.message); }
   finally { setButtonBusy(button, false); }
 });
+for (const dialog of document.querySelectorAll(".scan-dialog")) {
+  dialog.addEventListener("cancel", event => {
+    if (dialog.querySelector('[data-photo-busy="1"]')) event.preventDefault();
+  });
+  dialog.addEventListener("close", () => {
+    const photoForm = dialog.querySelector("#photo-review-form");
+    if (photoForm?.dataset.photoPreview) {
+      URL.revokeObjectURL(photoForm.dataset.photoPreview);
+      delete photoForm.dataset.photoPreview;
+    }
+  });
+}
+if (window.matchMedia("(pointer: fine) and (min-width: 601px)").matches) {
+  $("#barcode-search").focus({ preventScroll: true });
+}
 load(); setInterval(load, 12000);

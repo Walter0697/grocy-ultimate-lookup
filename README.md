@@ -34,6 +34,23 @@ Dashboard:
 http://localhost:9290/
 ```
 
+## Browser barcode scanning
+
+Open Dashboard and choose **Scan barcode** to use the phone's rear camera. The
+barcode is decoded in the browser, then sent through the same product-lookup
+preview as a manually entered code. Stock is changed only when the existing
+confirmation is submitted. No camera frames are uploaded.
+
+Camera access requires HTTPS (or localhost for development) and browser/OS
+permission. The page prefers a compatible native barcode detector and otherwise
+uses a pinned, locally served ZXing decoder. Mobile Safari and other browsers
+without native detection can use this fallback when camera access is available.
+If permission is denied or a camera cannot be used, type the barcode in the
+same field or focus that field and use a USB keyboard-wedge scanner with Enter.
+No scanner hardware is required for browser use; the Linux scanner service and
+device endpoints remain available. Connected device reports can be expanded
+under the lookup controls; those reports are not confirmation of a new location.
+
 ## External Scanner Dashboard
 
 The external scanner API checks Grocy first. Existing Grocy barcode mappings
@@ -188,6 +205,40 @@ name.
 Every hardware retry must reuse the same `event_id`. Duplicate event IDs return
 the original event and never apply the stock operation twice.
 
+For `/scanner/scan`, the Pi client now assigns a UUID `request_id` to each
+physical scan. A compatible server returns the same durable `event_id` for
+replays from the same device, and returns HTTP 409 if the UUID is reused with
+a different barcode, mode, quantity, or location. Distinct scans of identical
+products still receive distinct UUIDs. A replay while the original operation
+is in progress reports `processing`; it does not start another stock operation.
+Dismissing a receipt retains its key without reapplying stock. Older clients
+without `request_id` continue to receive server-generated event IDs.
+
+The optional durable scanner outbox can now be enabled after upgrading the
+lookup server to receipt protocol `device-scan-v1`:
+
+```bash
+python3 scripts/device_scanner.py --server http://lookup.local:9290 \
+  --device-id kitchen-pi --state-file /var/lib/grocy-scanner/state.json \
+  --outbox-file /var/lib/grocy-scanner/outbox.sqlite3
+```
+
+The input loop persists every scan immediately and sends it in order in the
+background. The captured mode, quantity and location never change after capture.
+The outbox checks server capabilities before delivery and retains the same
+UUID across transport retries and client restart. A failed/unknown Grocy
+operation goes to review; it is never submitted as a new stock mutation.
+A missing matching receipt acknowledgment blocks the queue for reconciliation.
+Inspect pending and review counts with the same flags plus `--outbox-status`;
+use `--durable-outbox` with the Pi service installer once the server is upgraded.
+Without `--outbox-file`, the original synchronous mode stays available.
+Do not re-scan after an ambiguous error: Grocy-side write vs acknowledgment
+reconciliation still requires care. The queue does not promise exactly-once
+writes across Grocy's independent transaction boundary.
+
+See [Phase 1 barcode station](docs/phase-1-barcode-station.md) for the remaining
+workflow and bench checks.
+
 Unknown items remain `pending` or `researching`. The dashboard allows editing
 the product name, description, image, location, and quantity unit. Confirmation
 creates the product and barcode in Grocy, saves the confirmed lookup locally,
@@ -277,7 +328,8 @@ The dashboard uses one newest-first Gallery Wall:
 - the preview popup selects add/remove/manage, quantity, and location before confirmation
 - lookup and Grocy write controls show progress and prevent duplicate submissions while requests run
 - set-mode submissions require explicit browser confirmation
-- products without images can optionally auto-create an external image-review task when enabled in Lookup settings
+- products without images can optionally auto-create an image-review task when enabled in Lookup settings
+- open **Dashboard → Needs review → Add photo** on a mobile browser or desktop. Take a photo or choose an existing JPEG, PNG, WebP or GIF (8 MB maximum), preview it, then select **Save photo**. This changes only photo metadata, not stock quantity. On Items, a catalog photo review can be completed from Dashboard and then selected again from the same variant; confirm stock separately. Telegram is not required for this web workflow.
 
 Preview a barcode without creating a scan event or changing stock:
 
@@ -551,39 +603,79 @@ page text will be sent to that provider.
 
 ## Coding-Agent Research Fallback
 
-The coding-agent fallback handles difficult barcodes that require multi-step
-research instead of extracting one known page. It uses one fresh ephemeral Codex
-CLI session per barcode and the same read-only Codex auth mount pattern used by
-Pochita.
+The optional coding-agent fallback researches difficult barcodes using a dedicated,
+private Codex CLI worker. It is disabled by default. Lookup's normal barcode sources,
+web workflow and API-key-based LLM extraction remain independent.
 
 Workflow:
 
-1. Local confirmed products, trusted cache, databases, and structured web lookup run normally.
-2. If no result exists, the best result confidence is `0.45` or lower, or only
-   a non-English name exists, a background agent search is queued.
-3. The current Grocy request returns immediately instead of waiting for Codex.
-4. Codex searches multiple sources for sourced English and returns strict product JSON.
-5. If no sourced English exists, Codex may translate the persisted trusted original name.
-6. The researched result is persisted in `/data/agent-search.sqlite3`.
-7. A later scan uses the agent result unless a stronger sourced result is available.
+1. Local confirmed products, trusted cache, databases and web lookup run normally.
+2. With opt-in enabled, a difficult barcode or non-English name queues one background job.
+3. Lookup returns immediately; the worker researches the public barcode and limited product hints.
+4. The worker returns validated JSON; results remain editable and lower-confidence than trusted sources.
+5. A failed or not-found job requires an explicit retry rather than repeatedly using plan allowance.
 
-Configuration:
+### Private self-hosted subscription setup
+
+The official [Codex authentication](https://developers.openai.com/codex/auth) and
+[non-interactive mode](https://developers.openai.com/codex/noninteractive) guides
+describe CLI sign-in and saved authentication. Use this worker **only for your own trusted,
+access-controlled self-hosted instance**, not as a public API or shared service. Protect
+the Lookup UI/API with authentication and network access controls first. Usage follows the
+signed-in account's plan and limits (including any purchased additional credits); it is not
+unlimited/free inference. No OpenAI API key is required for this worker. The separately
+configurable API-key-based LLM provider is billed independently if you opt in.
+
+1. Generate a random local worker token (e.g. `openssl rand -hex 32`) and set it
+   in your private `.env`, never in source control. It protects the worker's internal HTTP
+   endpoint; it is not a ChatGPT credential or API key.
+2. Configure:
 
 ```text
 ENABLE_AGENT_SEARCH=true
 AGENT_SEARCH_PATH=/data/agent-search.sqlite3
-AGENT_SEARCH_AUTH_PATH=/secrets/auth.json
+AGENT_SEARCH_WORKER_URL=http://codex-worker:9291
+AGENT_SEARCH_WORKER_TOKEN=<your-random-local-token>
+AGENT_SEARCH_MAX_PENDING=4
 AGENT_SEARCH_MODEL=gpt-5.4-mini
-AGENT_SEARCH_TIMEOUT_SECONDS=300
+AGENT_SEARCH_TIMEOUT_SECONDS=180
 AGENT_SEARCH_TRIGGER_CONFIDENCE=0.45
+ENABLE_LLM_FALLBACK=false
 ```
 
-Docker Compose mounts the host credential read-only:
+   Choose a Codex model actually available on your account if the sample model is unavailable.
+3. Build the optional worker and sign in yourself from a trusted local terminal. Enable
+   device-code login in your ChatGPT security settings if required.
 
-```yaml
-volumes:
-  - ~/.codex/auth.json:/secrets/auth.json:ro
+```bash
+docker compose --profile codex build codex-worker
+docker compose --profile codex run --rm --no-deps codex-worker codex -c 'forced_login_method="chatgpt"' -c 'cli_auth_credentials_store="file"' login --device-auth
+docker compose --profile codex up -d --build
 ```
+
+   The named volume `codex-home` is private to the worker and holds the CLI-generated
+   credentials so supported token renewals survive restarts. Treat it like a password:
+   don't copy credentials from your desktop, publish the volume, put tokens in CI, or
+   pass them into Lookup. Check `/settings/agent-search` from the trusted Lookup UI.
+   Authentication status is not proof of model entitlement or available quota.
+
+The worker has a read-only filesystem (except its private credentials volume and temporary
+scratch), no Grocy data mount, no app/API credentials passed to Codex, no exposed port,
+an internal token, one active turn at a time, bounded queue, timeout and output, no
+approval escalation, and local shell/connector/plugin tools disabled. It uses only hosted
+cached web search. If Codex refuses to run in your container's sandbox or login/model is
+unavailable, this feature fails closed; don't turn off host/container sandbox protections.
+The regular Lookup app continues operating. Public CI uses fixtures, never personal logins.
+
+If moving from the older auth-file mount, remove `AGENT_SEARCH_AUTH_PATH` and the
+`~/.codex/auth.json:/secrets/auth.json:ro` mount. The new worker does not use that
+file, and the legacy environment setting is accepted only for migration compatibility.
+
+For a distributed third-party app with its own account sign-in, use the official
+[Sign in with ChatGPT open-source plan-usage flow](https://developers.openai.com/siwc/quickstart)
+and scoped [Codex app-server provider](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)
+rather than reusing CLI credentials. That per-user OAuth registration/consent and token
+lifecycle is not implemented here.
 
 Inspect a job:
 
