@@ -50,3 +50,42 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 #grocy-status[data-reachable="unknown"] i{background:var(--muted);animation:none}
 .activity-controls{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px}.dashboard-main .activity-controls .scan-filters,.dashboard-main .activity-controls .dashboard-pagination{margin:0}.dashboard-pagination button[hidden]{display:none}
 @media(max-width:600px){.dashboard-main{gap:22px}.dashboard-main .scanner-status{gap:8px}.dashboard-main .scanner-device{padding:10px 12px;gap:5px}.station-location{padding-top:6px;gap:2px;display:flex;align-items:baseline;justify-content:space-between}.station-location strong{font-size:16px;text-align:right}.station-location small{font-size:10px;flex-shrink:0}.station-device-meta{gap:4px}.dashboard-main .activity-controls{gap:8px;align-items:flex-start;flex-wrap:wrap;margin-bottom:10px}.dashboard-main .activity-controls .scan-filters{gap:5px}.dashboard-main .activity-controls .dashboard-pagination{min-height:19px;justify-content:flex-start}.dashboard-main .dashboard-pagination .log-page-status{font-size:10px}}
+/* The scan workflow is primary. Hardware status is a compact optional detail. */
+.scan-workflow{display:grid;gap:16px;border-bottom:1px solid var(--line);padding-bottom:23px}
+.scan-workflow-copy h2{font:700 32px "Fraunces",Georgia,serif;line-height:1.1;margin:5px 0 6px}
+.scan-workflow-copy>p:not(.dashboard-eyebrow){font:500 14px/1.5 "DM Sans",system-ui,sans-serif;margin:0;color:var(--muted)}
+.scan-entry-row{display:flex;align-items:center;gap:10px;max-width:740px}
+.scan-entry-row .camera-scan-trigger{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:48px;padding:12px 16px;color:white;background:var(--green);border:1px solid var(--green);border-radius:6px;font:600 14px "DM Sans",system-ui,sans-serif;white-space:nowrap}
+.scan-entry-row .camera-scan-trigger:disabled,.scan-entry-row .quick-scan-submit:disabled{opacity:.55;cursor:wait}
+.scan-entry-divider{font-size:13px;color:var(--muted)}
+.scan-entry-row input{min-width:0;flex:1;min-height:48px;padding:10px 12px;background:var(--paper);border:1px solid var(--line);border-radius:6px;font:500 14px "DM Sans",system-ui,sans-serif}
+.scan-entry-row .quick-scan-submit{flex:0 0 auto;min-height:48px;border:0;border-radius:6px;background:var(--ink);color:var(--paper);padding:10px 18px;font:600 14px "DM Sans",system-ui,sans-serif;white-space:nowrap}
+.barcode-scan-status{color:var(--muted);font:500 12px/1.4 "DM Sans",system-ui,sans-serif;margin:6px 0 0;overflow-wrap:anywhere}.barcode-scan-status:empty{display:none}
+.scan-workflow .scan-loading{position:static;transform:none;margin:6px 0 0;background:transparent;font-size:11px}
+.station-overview[hidden]{display:none!important}
+.station-overview{max-width:760px;min-width:0;margin-top:0}
+.station-overview summary{display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px;min-height:26px;cursor:pointer;color:var(--muted);font:500 12px/1.4 "DM Sans",system-ui,sans-serif;list-style:none}
+.station-overview summary::-webkit-details-marker{display:none}
+.station-overview summary::before{content:"›";font-size:18px;line-height:1;color:var(--green);transition:transform .15s}
+.station-overview[open] summary::before{transform:rotate(90deg)}
+.station-summary-label{font-weight:600;color:var(--ink)}
+#station-summary-status{overflow-wrap:anywhere}
+.dashboard-main .station-overview .scanner-status{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;margin:10px 0 0}
+.dashboard-main .station-overview .scanner-device{padding:9px 11px;gap:5px}
+.station-overview .station-location{display:flex;gap:7px;justify-content:space-between;align-items:baseline;padding-top:5px}
+.station-overview .station-location strong{font-size:14px;text-align:right}
+@media(max-width:600px){
+ .dashboard-main{padding-top:18px;gap:24px}
+ .scan-workflow{gap:13px;padding-bottom:15px}
+ .scan-workflow-copy h2{font-size:29px}
+ .scan-workflow-copy>p:not(.dashboard-eyebrow){font-size:13px}
+ .scan-entry-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}
+ .scan-entry-row .camera-scan-trigger{grid-column:1/-1;width:100%;min-height:50px}
+ .scan-entry-divider{display:none}
+ .scan-entry-row input{width:100%;font-size:16px;min-height:44px}
+ .scan-entry-row .quick-scan-submit{min-height:44px}
+ .station-overview summary{min-height:30px;align-items:baseline;font-size:11px}
+ .station-overview .station-summary-label{font-size:12px}
+ .dashboard-main .station-overview .scanner-status{grid-template-columns:1fr}
+ .topbar .header-actions:empty{display:none}
+}
