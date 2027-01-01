@@ -323,7 +323,8 @@ SCANNER_SELECTOR_TOKENS=kitchen-selector:replace-with-different-selector-token
 SCANNER_LOCATION_PATH=/data/scanner-locations.sqlite3
 ```
 
-Use different strong tokens for every device. Bindings are comma-separated
+Use different strong tokens for every device; the location API refuses
+shared tokens and malformed/duplicate IDs. Bindings are comma-separated
 `selector-id:scanner-id` pairs; the selector cannot supply an arbitrary
 scanner ID. Keep both APIs on a trusted LAN or use HTTPS with certificate
 validation. Do not expose the existing legacy unauthenticated scan/dashboard
@@ -360,7 +361,11 @@ Render Ready only if the response has `status:"ready"` and
 refreshes acknowledgement as it polls. A selection that has not been
 acknowledged within ten seconds reports `pending`; mark the OLED Not synced
 on HTTP error, network disconnect, or any other state. Do not keep showing
-Ready from a cached successful response. A stale revision gives HTTP 409:
+Ready from a cached successful response. An offline selector's unsent
+highlight is not a selection; the server's prior accepted shelf remains
+authoritative even if the selector cannot reach it. Do not scan while the
+OLED is Not synced or a new selection is awaiting confirmation. A stale
+revision gives HTTP 409:
 reload current state and request a new selection only after explicit user
 confirmation; never write an old retry over a newer choice. Unknown locations
 return 404, and authentication failures return 401/403.
@@ -386,6 +391,7 @@ still online.
 
 First test with a fixture: select Pantry, wait for Ready, queue one scan; then
 select Fridge, wait for Ready, queue another. Deliver both afterwards and
-verify each uses its captured location. Also disconnect the selector/Pi and
-verify no new scan silently uses a stale location. Firmware and physical
+verify each uses its captured location. Also disconnect the Pi and verify it
+refuses new scans rather than using a stale location. Disconnect the selector and verify its OLED cannot
+display Ready for an unsent choice. Firmware and physical
 device bench verification remain separate from this API/client change.

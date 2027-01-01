@@ -18,7 +18,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import settings
 from app.grocy import GrocyError
-from app.scanner_devices import expected_device_token, parse_device_tokens
 
 ACK_FRESH_SECONDS = 10
 ID_MAX = 120
@@ -142,21 +141,54 @@ def _require_token(expected: str | None, supplied: str | None) -> None:
         raise HTTPException(status_code=403, detail="Invalid location device token")
 
 
+def _strict_pairs(value: str) -> dict[str, str]:
+    """Fail closed on malformed or duplicate config IDs in this new API."""
+    if not value.strip():
+        return {}
+    pairs: dict[str, str] = {}
+    for item in value.split(","):
+        key, sep, target = item.partition(":")
+        key, target = key.strip(), target.strip()
+        if not sep or not key or not target or key in pairs:
+            return {}
+        pairs[key] = target
+    return pairs
+
+
+def _configured_pi_token(scanner_id: str) -> str | None:
+    tokens = _strict_pairs(settings.scanner_device_tokens)
+    expected = tokens.get(scanner_id)
+    # Duplicate keys undermine per-device scope. Treat the route as
+    # unconfigured until each participating device has its own token.
+    selector_tokens = _strict_pairs(settings.scanner_selector_tokens)
+    if (
+        expected and selector_tokens
+        and list(tokens.values()).count(expected) == 1
+        and expected not in selector_tokens.values()
+    ):
+        return expected
+    return None
+
+
 def _selector_target(selector_id: str, token: str | None) -> str:
-    target = parse_device_tokens(settings.scanner_selector_bindings).get(selector_id)
-    if not target or target == selector_id or not expected_device_token(target):
+    target = _strict_pairs(settings.scanner_selector_bindings).get(selector_id)
+    if not target or target == selector_id or not _configured_pi_token(target):
         raise HTTPException(status_code=403, detail="Location selector is not bound to a protected scanner")
-    expected = parse_device_tokens(settings.scanner_selector_tokens).get(selector_id)
-    if expected and expected in parse_device_tokens(settings.scanner_device_tokens).values():
+    tokens = _strict_pairs(settings.scanner_selector_tokens)
+    expected = tokens.get(selector_id)
+    if expected and (
+        list(tokens.values()).count(expected) != 1
+        or expected in _strict_pairs(settings.scanner_device_tokens).values()
+    ):
         raise HTTPException(status_code=403, detail="Selector must have a separate token")
     _require_token(expected, token)
     return target
 
 
 def _require_mapped_scanner(scanner_id: str, token: str | None) -> None:
-    if scanner_id not in parse_device_tokens(settings.scanner_selector_bindings).values():
+    if scanner_id not in _strict_pairs(settings.scanner_selector_bindings).values():
         raise HTTPException(status_code=403, detail="Scanner is not configured for location selection")
-    _require_token(expected_device_token(scanner_id), token)
+    _require_token(_configured_pi_token(scanner_id), token)
 
 
 def _store() -> ScannerLocationStore:

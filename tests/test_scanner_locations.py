@@ -60,6 +60,32 @@ def test_strict_auth_and_selector_scope(fixture, monkeypatch):
     assert client.get(SELECTOR_STATE, headers=SELECTOR).status_code == 403
 
 
+def test_shared_device_tokens_fail_closed(fixture, monkeypatch):
+    client, _ = fixture
+    monkeypatch.setattr(settings, "scanner_selector_tokens", "selector-a:test-selector-only,selector-b:test-selector-only")
+    assert client.get(SELECTOR_STATE, headers=SELECTOR).status_code == 403
+    monkeypatch.setattr(settings, "scanner_selector_tokens", "selector-a:test-pi-only,selector-b:test-selector-b")
+    assert client.get(SELECTOR_STATE, headers={"X-Selector-Token": "test-pi-only"}).status_code == 403
+    assert client.get(PI_STATE, headers=PI).status_code == 403
+    monkeypatch.setattr(settings, "scanner_selector_tokens", "selector-a:test-selector-only,selector-b:test-selector-b")
+    monkeypatch.setattr(settings, "scanner_device_tokens", "pi-a:test-pi-only,pi-b:test-pi-only")
+    assert client.get(PI_STATE, headers=PI).status_code == 403
+    assert choose(client, 3).status_code == 403
+
+
+def test_malformed_or_duplicate_pair_config_fails_closed(fixture, monkeypatch):
+    client, _ = fixture
+    monkeypatch.setattr(settings, "scanner_selector_bindings", "selector-a:pi-a,selector-a:pi-b")
+    assert choose(client, 3).status_code == 403
+    monkeypatch.setattr(settings, "scanner_selector_bindings", "selector-a:pi-a")
+    monkeypatch.setattr(settings, "scanner_selector_tokens", "selector-a:test-selector-only,malformed")
+    assert choose(client, 3).status_code == 403
+    monkeypatch.setattr(settings, "scanner_selector_tokens", "selector-a:test-selector-only")
+    monkeypatch.setattr(settings, "scanner_device_tokens", "pi-a:test-pi-only,pi-a:other")
+    assert client.get(PI_STATE, headers=PI).status_code == 403
+    assert choose(client, 3).status_code == 403
+
+
 def test_selection_validates_location_and_compare_and_swap(fixture):
     client, _ = fixture
     r = client.get(SELECTOR_STATE, headers=SELECTOR)
