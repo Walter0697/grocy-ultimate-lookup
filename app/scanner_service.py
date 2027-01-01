@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from uuid import uuid4
@@ -25,6 +26,10 @@ from app.scan_events import ScanEventStore
 logger = logging.getLogger(__name__)
 
 
+class PhotoReviewConflict(ValueError):
+    """A photo upload is not associated with a pending photo review."""
+
+
 class ScannerService:
     def __init__(
         self,
@@ -37,6 +42,7 @@ class ScannerService:
         history_store: ProductEditHistoryStore | None = None,
         community_catalog=None,
     ) -> None:
+        self._photo_upload_lock = asyncio.Lock()
         self.settings_store = settings_store or AppSettingsStore(settings.app_settings_path)
         self.store = store or ScanEventStore(settings.scan_events_path)
         self.grocy = grocy or GrocyClient()
@@ -312,9 +318,9 @@ class ScannerService:
         variant_id: str,
         location_id: int | None = None,
     ) -> dict:
-        existing_review = self.store.get_open_review_by_barcode(
+        existing_review = self.store.get_catalog_photo_review(
             barcode=barcode,
-            review_kind="catalog_image",
+            variant_id=variant_id,
         )
         if existing_review is not None:
             return existing_review
@@ -335,7 +341,28 @@ class ScannerService:
             },
         )
 
-    async def attach_image_to_event(self, event_id: str, image_url: str) -> dict:
+    def require_pending_photo_review(self, event_id: str) -> dict:
+        event = self._required(event_id)
+        if event.get("review_kind") not in {"catalog_image", "image_update"} or event.get("status") != "pending":
+            raise PhotoReviewConflict(event_id)
+        return event
+
+    async def attach_image_to_event(
+        self,
+        event_id: str,
+        image_url: str,
+        *,
+        source: str = "telegram_review_upload",
+        pending_photo_only: bool = False,
+    ) -> dict:
+        # Recheck the event after acquiring the lock: two phone/browser uploads
+        # cannot both complete a single pending review.
+        async with self._photo_upload_lock:
+            if pending_photo_only:
+                self.require_pending_photo_review(event_id)
+            return await self._attach_image_to_event(event_id, image_url, source=source)
+
+    async def _attach_image_to_event(self, event_id: str, image_url: str, *, source: str) -> dict:
         event = self._required(event_id)
         if event.get("review_kind") == "catalog_image":
             payload = event.get("lookup_payload") or {}
@@ -380,7 +407,7 @@ class ScannerService:
             barcode=barcode,
             before_snapshot=before_snapshot,
             updated=updated,
-            source="telegram_review_upload",
+            source=source,
             related_event_id=event_id,
             original_source=original_source,
             export_image_url=image_url,

@@ -23,16 +23,31 @@
       <a href="/settings">Settings</a>
     </nav>
     <div class="header-actions">
-      <span class="online"><i></i> Grocy online</span>
+      <span id="grocy-status" class="online" role="status" data-reachable="unknown"><i></i><span>Checking Grocy</span></span>
       <form id="quick-scan" class="quick-scan">
-        <input name="barcode" placeholder="Scan barcode + Enter" autocomplete="off" required autofocus>
+        <label class="visually-hidden" for="barcode-search">Barcode</label>
+        <input id="barcode-search" name="barcode" placeholder="Scan or enter barcode" autocomplete="off" required>
+        <button type="submit" class="quick-scan-submit">Look up</button>
         <span class="scan-loading" aria-live="polite"><i></i><b>Looking up product...</b></span>
       </form>
     </div>
   </header>
 
-  <main>
-    <nav class="filters scan-filters">
+  <main class="dashboard-main">
+    <section class="station-overview" aria-labelledby="station-heading">
+      <div class="dashboard-section-heading">
+        <div><p class="dashboard-eyebrow">STATION STATUS</p><h2 id="station-heading">Scanner station</h2></div>
+        <p>Connected devices and their reported location.</p>
+      </div>
+      <div id="scanner-status" class="scanner-status" aria-live="polite"></div>
+    </section>
+    <section class="activity-overview" aria-labelledby="activity-heading">
+      <div class="dashboard-section-heading">
+        <div><p class="dashboard-eyebrow">RECENT ACTIVITY</p><h2 id="activity-heading">Scans &amp; reviews</h2></div>
+        <p>Review products, add photos and track stock changes.</p>
+      </div>
+    <div class="activity-controls">
+    <nav class="filters scan-filters" aria-label="Filter scan history">
       <button class="active" data-filter="all">All <b id="all-count">0</b></button>
       <button data-filter="review">Needs review <b id="review-count">0</b></button>
       <button data-filter="applied">Applied</button>
@@ -43,8 +58,9 @@
       <span id="dashboard-page-status" class="log-page-status">0 results</span>
       <button type="button" id="dashboard-next" class="secondary">Next</button>
     </div>
-    <section id="scanner-status" class="scanner-status" aria-live="polite"></section>
+    </div>
     <div id="event-grid" class="event-grid"></div>
+    </section>
   </main>
 
   <dialog id="scan-dialog" class="scan-dialog">
@@ -59,7 +75,7 @@
     <button id="close-review-dialog" class="close">Close</button>
     <div id="review-dialog-content"></div>
   </dialog>
-  <div id="toast"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
   {{APP_VERSION_BADGE}}
   <script src="/static/stock-confirm.js"></script>
   <script src="/static/app.js"></script>
