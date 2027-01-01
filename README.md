@@ -188,6 +188,40 @@ name.
 Every hardware retry must reuse the same `event_id`. Duplicate event IDs return
 the original event and never apply the stock operation twice.
 
+For `/scanner/scan`, the Pi client now assigns a UUID `request_id` to each
+physical scan. A compatible server returns the same durable `event_id` for
+replays from the same device, and returns HTTP 409 if the UUID is reused with
+a different barcode, mode, quantity, or location. Distinct scans of identical
+products still receive distinct UUIDs. A replay while the original operation
+is in progress reports `processing`; it does not start another stock operation.
+Dismissing a receipt retains its key without reapplying stock. Older clients
+without `request_id` continue to receive server-generated event IDs.
+
+The optional durable scanner outbox can now be enabled after upgrading the
+lookup server to receipt protocol `device-scan-v1`:
+
+```bash
+python3 scripts/device_scanner.py --server http://lookup.local:9290 \
+  --device-id kitchen-pi --state-file /var/lib/grocy-scanner/state.json \
+  --outbox-file /var/lib/grocy-scanner/outbox.sqlite3
+```
+
+The input loop persists every scan immediately and sends it in order in the
+background. The captured mode, quantity and location never change after capture.
+The outbox checks server capabilities before delivery and retains the same
+UUID across transport retries and client restart. A failed/unknown Grocy
+operation goes to review; it is never submitted as a new stock mutation.
+A missing matching receipt acknowledgment blocks the queue for reconciliation.
+Inspect pending and review counts with the same flags plus `--outbox-status`;
+use `--durable-outbox` with the Pi service installer once the server is upgraded.
+Without `--outbox-file`, the original synchronous mode stays available.
+Do not re-scan after an ambiguous error: Grocy-side write vs acknowledgment
+reconciliation still requires care. The queue does not promise exactly-once
+writes across Grocy's independent transaction boundary.
+
+See [Phase 1 barcode station](docs/phase-1-barcode-station.md) for the remaining
+workflow and bench checks.
+
 Unknown items remain `pending` or `researching`. The dashboard allows editing
 the product name, description, image, location, and quantity unit. Confirmation
 creates the product and barcode in Grocy, saves the confirmed lookup locally,

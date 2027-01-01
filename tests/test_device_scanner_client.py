@@ -37,3 +37,16 @@ def test_scan_payload_still_uses_state_file_values(tmp_path: Path) -> None:
         "quantity": 0,
         "location_id": 4,
     }
+
+
+def test_scan_once_assigns_unique_receipt_per_physical_scan(monkeypatch) -> None:
+    from uuid import UUID
+    from scripts import device_scanner
+    seen = []
+    monkeypatch.setattr(device_scanner, "post_scan", lambda server, data, token=None: seen.append(data) or {"message": "OK"})
+    monkeypatch.setattr(device_scanner, "post_heartbeat", lambda *a, **kw: {})
+    args = Namespace(device_id="kitchen-pi", state_file=None, mode="add", quantity=1, location_id=None, server="http://localhost", token=None)
+    assert device_scanner.scan_once(args, "123456") == 0
+    assert device_scanner.scan_once(args, "123456") == 0
+    assert UUID(seen[0]["request_id"]) != UUID(seen[1]["request_id"])
+    assert seen[0]["barcode"] == seen[1]["barcode"]

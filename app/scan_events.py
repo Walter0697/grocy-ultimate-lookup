@@ -8,6 +8,9 @@ from typing import Any
 from app.models import ScanEventListResponse, ScanEventRequest
 
 
+DEVICE_RECEIPT_PREFIX = "device-scan-v1-"
+
+
 class ScanEventStore:
     DASHBOARD_FILTERS = ("all", "review", "applied", "failed")
 
@@ -53,18 +56,19 @@ class ScanEventStore:
                 db.execute("ALTER TABLE scan_events ADD COLUMN review_kind TEXT")
 
     def create(self, event: ScanEventRequest) -> tuple[dict, bool]:
-        existing = self.get(event.event_id)
-        if existing:
-            return existing, False
+        # Claim an event in a single SQLite statement, even with concurrent workers.
         with self._connect() as db:
-            db.execute(
+            cursor = db.execute(
                 """
                 INSERT INTO scan_events (event_id, device_id, barcode, mode, quantity, location_id, status)
                 VALUES (?, ?, ?, ?, ?, ?, 'processing')
+                ON CONFLICT(event_id) DO NOTHING
                 """,
                 (event.event_id, event.device_id, event.barcode, event.mode, event.quantity, event.location_id),
             )
-        return self.get(event.event_id), True
+            row = db.execute("SELECT * FROM scan_events WHERE event_id = ?", (event.event_id,)).fetchone()
+            assert row is not None
+            return self._row(row), cursor.rowcount == 1
 
     def get(self, event_id: str) -> dict | None:
         with self._connect() as db:
@@ -264,7 +268,16 @@ class ScanEventStore:
 
     def delete(self, event_id: str) -> bool:
         with self._connect() as db:
-            cursor = db.execute("DELETE FROM scan_events WHERE event_id = ?", (event_id,))
+            if event_id.startswith(DEVICE_RECEIPT_PREFIX):
+                # Dismiss a device receipt in the UI, but keep its idempotency key.
+                # A delayed network replay must never recreate an already handled scan.
+                cursor = db.execute(
+                    "UPDATE scan_events SET status = 'dismissed', updated_at = CURRENT_TIMESTAMP "
+                    "WHERE event_id = ? AND status NOT IN ('processing', 'dismissed')",
+                    (event_id,),
+                )
+            else:
+                cursor = db.execute("DELETE FROM scan_events WHERE event_id = ?", (event_id,))
         return cursor.rowcount > 0
 
     def _row(self, row: sqlite3.Row) -> dict:

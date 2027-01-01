@@ -283,3 +283,26 @@ If scans do not appear in the service logs:
 
 Direct `/dev/input/by-id/...` binding is the most reliable option because the
 stable symlink survives better than raw `eventN` numbering across reboots.
+
+
+## Opt-in continuous barcode queue
+
+Upgrade the lookup server first. Confirm `GET /scanner/capabilities` returns
+`{"receipt_protocol":"device-scan-v1"}`. Install with the existing options plus
+`--durable-outbox` to persist each scan under the shared state directory in
+`outbox.sqlite3`. If invoking the scanner directly, add `--outbox-file` with the
+absolute SQLite path. The queue is bound to the original server and device, and
+captures mode, quantity and location at scan time. The capture loop remains
+ready while a background worker delivers in order. `QUEUED` means stored
+locally, not that Grocy stock changed. `OK` is the server's applied receipt;
+`REVIEW`, `WAITING`, or `OUTBOX BLOCKED` means further action may be required.
+
+With the same scanner/server options, `--outbox-status --outbox-file PATH` shows
+counts and review receipts without sending them. Never delete the database to
+force replay. An ambiguous Grocy write or indefinitely processing receipt
+requires checking its original ID and actual stock in the dashboard. Unknown
+products remain in the dashboard review queue. A malformed/nonmatching receipt
+response fails closed and blocks later sends. The old synchronous mode remains
+available by omitting the outbox flag.
+
+Bench validation still needed: a real USB scanner and isolated Grocy test stock.
