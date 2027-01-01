@@ -34,6 +34,23 @@ Dashboard:
 http://localhost:9290/
 ```
 
+## Browser barcode scanning
+
+Open Dashboard and choose **Scan barcode** to use the phone's rear camera. The
+barcode is decoded in the browser, then sent through the same product-lookup
+preview as a manually entered code. Stock is changed only when the existing
+confirmation is submitted. No camera frames are uploaded.
+
+Camera access requires HTTPS (or localhost for development) and browser/OS
+permission. The page prefers a compatible native barcode detector and otherwise
+uses a pinned, locally served ZXing decoder. Mobile Safari and other browsers
+without native detection can use this fallback when camera access is available.
+If permission is denied or a camera cannot be used, type the barcode in the
+same field or focus that field and use a USB keyboard-wedge scanner with Enter.
+No scanner hardware is required for browser use; the Linux scanner service and
+device endpoints remain available. Connected device reports can be expanded
+under the lookup controls; those reports are not confirmation of a new location.
+
 ## External Scanner Dashboard
 
 The external scanner API checks Grocy first. Existing Grocy barcode mappings

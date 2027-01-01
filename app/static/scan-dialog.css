@@ -16,3 +16,17 @@
 @media(max-width:600px){.topbar .quick-scan{width:100%}.topbar .quick-scan input{font-size:16px}.scan-dialog{max-height:calc(100dvh - 20px);width:calc(100vw - 20px);padding:16px;border-radius:8px}.scan-dialog .review-form input,.scan-dialog .review-form select,.scan-dialog .review-form textarea,.scan-dialog .product-edit-fields input,.scan-dialog .product-edit-fields textarea{font-size:16px}.scan-dialog .review-form label,.scan-dialog .product-edit-fields label{font-size:12px}.scan-dialog .photo-picker-control input[type=file]{font-size:16px}}
 
 .photo-review-heading{clear:both;margin:0 0 12px}.photo-review-heading .drawer-kicker{padding-top:4px}.photo-review-heading .drawer-operation{margin:8px 0 0}.photo-review-missing{margin:8px 0;padding:10px 12px;background:#e9e3d7;border-radius:5px;font-size:12px;color:var(--muted)}.photo-review-existing{margin:12px 0;height:145px}#photo-review-form{margin-top:16px}@media(max-width:600px){.photo-review-existing{height:115px;margin:8px 0}.photo-review-heading h2{font-size:24px}}
+.camera-scan-dialog{width:min(520px,calc(100vw - 20px));padding:20px;background:var(--paper)}
+.camera-scan-header{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px}
+.camera-scan-header h2{font-size:24px;margin:0}
+.camera-scan-header button{min-height:44px;padding:8px 12px;border:1px solid var(--line);border-radius:5px;color:var(--ink);background:transparent;font:600 13px "DM Sans",system-ui,sans-serif}
+.camera-viewfinder{position:relative;aspect-ratio:4/3;overflow:hidden;border-radius:8px;background:#252a25}
+.camera-viewfinder video{display:block;width:100%;height:100%;object-fit:contain}
+.camera-guide{position:absolute;left:10%;right:10%;top:35%;bottom:35%;border:2px solid #fff;border-radius:8px;box-shadow:0 0 0 999px #20272033;pointer-events:none}
+#camera-scan-status{font-size:14px;font-weight:600;line-height:1.45;margin:14px 0 7px}
+#camera-scan-status.camera-scan-error{color:var(--red)}
+.camera-privacy-note{font-size:12px;color:var(--muted);line-height:1.5;margin:0}
+@media(max-width:600px){.camera-scan-dialog{padding:16px}.camera-viewfinder{aspect-ratio:4/3}}
+
+.scan-workflow .scan-entry-row input{width:100%;min-width:0;flex:1;min-height:48px;padding:10px 12px;font:500 14px "DM Sans",system-ui,sans-serif;border-radius:6px;background:var(--paper)}
+@media(max-width:600px){.scan-workflow .scan-entry-row input{min-height:44px;font-size:16px}.topbar:has(#grocy-status) .header-actions{display:none}}

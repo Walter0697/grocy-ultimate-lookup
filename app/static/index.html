@@ -24,22 +24,35 @@
     </nav>
     <div class="header-actions">
       <span id="grocy-status" class="online" role="status" data-reachable="unknown"><i></i><span>Checking Grocy</span></span>
-      <form id="quick-scan" class="quick-scan">
-        <label class="visually-hidden" for="barcode-search">Barcode</label>
-        <input id="barcode-search" name="barcode" placeholder="Scan or enter barcode" autocomplete="off" required>
-        <button type="submit" class="quick-scan-submit">Look up</button>
-        <span class="scan-loading" aria-live="polite"><i></i><b>Looking up product...</b></span>
-      </form>
+
     </div>
   </header>
 
   <main class="dashboard-main">
-    <section class="station-overview" aria-labelledby="station-heading">
-      <div class="dashboard-section-heading">
-        <div><p class="dashboard-eyebrow">STATION STATUS</p><h2 id="station-heading">Scanner station</h2></div>
-        <p>Connected devices and their reported location.</p>
+    <section class="scan-workflow" aria-labelledby="scan-heading">
+      <div class="scan-workflow-copy">
+        <p class="dashboard-eyebrow">INVENTORY</p>
+        <h2 id="scan-heading">Scan a product</h2>
+        <p>Use your phone camera, enter a barcode or scan with a USB keyboard scanner.</p>
       </div>
-      <div id="scanner-status" class="scanner-status" aria-live="polite"></div>
+      <form id="quick-scan" class="quick-scan">
+        <div class="scan-entry-row">
+          <button type="button" id="open-camera-scan" class="camera-scan-trigger">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5 10 3h4l2 2h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/><circle cx="12" cy="13" r="4"/></svg>
+            Scan barcode
+          </button>
+          <span class="scan-entry-divider">or</span>
+          <label class="visually-hidden" for="barcode-search">Barcode</label>
+          <input id="barcode-search" name="barcode" placeholder="Enter barcode" autocomplete="off" required>
+          <button type="submit" class="quick-scan-submit">Look up</button>
+        </div>
+        <span class="scan-loading" aria-live="polite"><i></i><b>Looking up product...</b></span>
+        <p id="barcode-scan-status" class="barcode-scan-status" role="status" aria-live="polite"></p>
+      </form>
+      <details id="scanner-station" class="station-overview" hidden>
+        <summary><span class="station-summary-label">Optional scanner hardware</span><span id="station-summary-status"></span></summary>
+        <div id="scanner-status" class="scanner-status"></div>
+      </details>
     </section>
     <section class="activity-overview" aria-labelledby="activity-heading">
       <div class="dashboard-section-heading">
@@ -63,6 +76,12 @@
     </section>
   </main>
 
+  <dialog id="camera-scan-dialog" class="scan-dialog camera-scan-dialog" aria-labelledby="camera-scan-title">
+    <div class="camera-scan-header"><h2 id="camera-scan-title">Scan barcode</h2><button type="button" id="close-camera-scan" class="secondary">Close</button></div>
+    <div class="camera-viewfinder"><video autoplay muted playsinline aria-label="Live camera preview"></video><div class="camera-guide" aria-hidden="true"></div></div>
+    <p id="camera-scan-status" role="status" aria-live="polite">Starting camera…</p>
+    <p class="camera-privacy-note">Barcode decoding stays on your device. Only the decoded code is sent for product lookup; no camera images are uploaded.</p>
+  </dialog>
   <dialog id="scan-dialog" class="scan-dialog">
     <button id="close-scan-dialog" class="close">Close</button>
     <div id="scan-preview-content"></div>
@@ -79,5 +98,6 @@
   {{APP_VERSION_BADGE}}
   <script src="/static/stock-confirm.js"></script>
   <script src="/static/app.js"></script>
+  <script src="/static/camera-barcode.js"></script>
 </body>
 </html>

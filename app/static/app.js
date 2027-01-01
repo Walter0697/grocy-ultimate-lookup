@@ -45,6 +45,7 @@ function setQuickScanBusy(busy) {
   form.classList.toggle("busy", busy);
   form.querySelector("input").disabled = busy;
   form.querySelector("button[type=submit]").disabled = busy;
+  form.querySelector("#open-camera-scan").disabled = busy;
 }
 function setButtonBusy(button, busy, label) {
   if (!button) return;
@@ -299,10 +300,17 @@ function scannerStatusLine(device) {
 function renderScannerStatus() {
   const devices = options.scanner_devices || [];
   const node = $("#scanner-status");
+  const panel = $("#scanner-station");
+  panel.hidden = devices.length === 0;
   if (!devices.length) {
-    node.innerHTML = `<div class="scanner-empty">No scanner clients have checked in yet.</div>`;
+    node.replaceChildren();
+    $("#station-summary-status").textContent = "";
     return;
   }
+  const online = devices.filter(device => device.online);
+  const locations = [...new Set(online.map(device => device.location_name || options.locations.find(x => x.id === device.location_id)?.name).filter(Boolean))];
+  const location = locations.length === 1 ? `Reported: ${locations[0]}` : locations.length > 1 ? "Different reported locations" : "";
+  $("#station-summary-status").textContent = [`${devices.length} device${devices.length === 1 ? "" : "s"} · ${online.length} online`, location].filter(Boolean).join(" · ");
   node.innerHTML = devices.map(scannerStatusLine).join("");
 }
 function productById(productId) {
@@ -548,9 +556,10 @@ async function load() {
 }
 $("#quick-scan").addEventListener("submit", async event => {
   event.preventDefault(); const barcode = new FormData(event.target).get("barcode").trim();
+  if (!barcode || event.target.classList.contains("busy")) return;
   setQuickScanBusy(true);
-  try { openScanDialog(await api(`/scan-preview/${encodeURIComponent(barcode)}`)); event.target.barcode.value = ""; }
-  catch (error) { toast(error.message); }
+  try { openScanDialog(await api(`/scan-preview/${encodeURIComponent(barcode)}`)); event.target.barcode.value = ""; $("#barcode-scan-status").textContent = ""; }
+  catch (error) { $("#barcode-scan-status").textContent = "Lookup failed. Correct the barcode or try again."; toast(error.message); }
   finally { setQuickScanBusy(false); }
 });
 document.addEventListener("click", async event => {
@@ -721,5 +730,8 @@ for (const dialog of document.querySelectorAll(".scan-dialog")) {
       delete photoForm.dataset.photoPreview;
     }
   });
+}
+if (window.matchMedia("(pointer: fine) and (min-width: 601px)").matches) {
+  $("#barcode-search").focus({ preventScroll: true });
 }
 load(); setInterval(load, 12000);
