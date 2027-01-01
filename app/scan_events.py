@@ -103,6 +103,24 @@ class ScanEventStore:
             ).fetchone()
         return self._row(row) if row else None
 
+    def get_catalog_photo_review(self, *, barcode: str, variant_id: str) -> dict | None:
+        # Find a specific variant's pending or ready photo, not another variant's.
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM scan_events WHERE barcode = ? AND review_kind = 'catalog_image' "
+                "AND status IN ('pending', 'researching', 'failed', 'processing', 'dismissed') "
+                "ORDER BY updated_at DESC, created_at DESC",
+                (barcode,),
+            ).fetchall()
+        for row in rows:
+            event = self._row(row)
+            payload = event.get("lookup_payload") or {}
+            if not isinstance(payload, dict) or payload.get("variant_id") != variant_id:
+                continue
+            if event["status"] != "dismissed" or (payload.get("catalog_image_ready") and event.get("image_url")):
+                return event
+        return None
+
     def create_review_event(
         self,
         *,

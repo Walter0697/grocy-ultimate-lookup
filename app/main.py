@@ -57,7 +57,7 @@ from app.models import (
 )
 from app.orchestrator import LookupOrchestrator
 from app.scanner_devices import ScannerDeviceRegistry, expected_device_token
-from app.scanner_service import ScannerService
+from app.scanner_service import PhotoReviewConflict, ScannerService
 
 logger = logging.getLogger(__name__)
 
@@ -419,9 +419,20 @@ async def save_uploaded_product_image(file: UploadFile) -> dict[str, str]:
     if suffix is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Upload must be a JPEG, PNG, WebP, or GIF image")
 
-    content = await file.read()
+    # Read at most one byte over the advertised limit; don't load huge files.
+    content = await file.read(8 * 1024 * 1024 + 1)
     if len(content) > 8 * 1024 * 1024:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Image upload must be 8 MB or smaller")
+    # Content-Type comes from the client. Check the matching file signature before
+    # storing a public/static upload; extensions and filenames are not trusted.
+    signatures = {
+        ".jpg": content.startswith(b"\xff\xd8\xff"),
+        ".png": content.startswith(b"\x89PNG\r\n\x1a\n"),
+        ".webp": len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP",
+        ".gif": content.startswith((b"GIF87a", b"GIF89a")),
+    }
+    if not signatures[suffix]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File content does not match the image type")
 
     file_name = f"{uuid4().hex}{suffix}"
     target = uploaded_images_path / file_name
@@ -464,6 +475,23 @@ async def attach_scan_event_image(event_id: str, file: UploadFile = File(...)) -
         return await scanner.attach_image_to_event(event_id, uploaded["image_url"])
     except KeyError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan event not found")
+    except GrocyError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+
+
+@app.post("/dashboard/photo-reviews/{event_id}/image")
+async def dashboard_attach_photo_review(event_id: str, file: UploadFile = File(...)) -> dict:
+    """Attach a photo only to a current review, never apply a stock operation."""
+    try:
+        scanner.require_pending_photo_review(event_id)
+        uploaded = await save_uploaded_product_image(file)
+        return await scanner.attach_image_to_event(
+            event_id, uploaded["image_url"], source="web_review_upload", pending_photo_only=True
+        )
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo review is no longer available")
+    except PhotoReviewConflict:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This photo review is no longer pending. Refresh Dashboard.")
     except GrocyError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 

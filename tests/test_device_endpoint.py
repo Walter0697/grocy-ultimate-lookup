@@ -9,6 +9,7 @@ from app.config import settings
 from app.main import (
     app,
     create_device_scan,
+    dashboard_attach_photo_review,
     dashboard_edit_product,
     dashboard_products,
     dashboard_options,
@@ -297,7 +298,7 @@ def test_attach_scan_event_image_endpoint_uploads_and_delegates(monkeypatch, tmp
 
     monkeypatch.setattr(scanner, "attach_image_to_event", fake_attach_image)
 
-    upload = UploadFile(filename="product.jpg", file=BytesIO(b"fake-image"), headers=Headers({"content-type": "image/jpeg"}))
+    upload = UploadFile(filename="product.jpg", file=BytesIO(b"\xff\xd8\xfffake-image"), headers=Headers({"content-type": "image/jpeg"}))
     response = run(attach_scan_event_image("event-1", upload))
 
     assert response["event_id"] == "event-1"
@@ -317,10 +318,61 @@ def test_external_attach_scan_event_image_uploads_and_delegates(monkeypatch, tmp
 
     monkeypatch.setattr("app.main.attach_scan_event_image", fake_attach_scan_event_image)
 
-    upload = UploadFile(filename="product.jpg", file=BytesIO(b"fake-image"), headers=Headers({"content-type": "image/jpeg"}))
+    upload = UploadFile(filename="product.jpg", file=BytesIO(b"\xff\xd8\xfffake-image"), headers=Headers({"content-type": "image/jpeg"}))
     response = run(external_attach_scan_event_image("event-1", upload, x_gul_api_key="gul-secret"))
 
     assert response["event_id"] == "event-1"
+
+
+def test_web_photo_review_endpoint_checks_pending_and_uses_web_source(monkeypatch, tmp_path) -> None:
+    from app import main as app_main
+    monkeypatch.setattr(app_main, "uploaded_images_path", tmp_path)
+    monkeypatch.setattr(settings, "uploaded_images_base_url", "http://lookup.test/uploaded-images")
+    monkeypatch.setattr(scanner, "require_pending_photo_review", lambda event_id: {"event_id": event_id})
+
+    async def fake_attach_image(event_id, image_url, *, source, pending_photo_only):
+        assert source == "web_review_upload"
+        assert pending_photo_only is True
+        return {"event_id": event_id, "image_url": image_url}
+
+    monkeypatch.setattr(scanner, "attach_image_to_event", fake_attach_image)
+    upload = UploadFile(filename="photo.jpg", file=BytesIO(b"\xff\xd8\xfftest"), headers=Headers({"content-type": "image/jpeg"}))
+    response = run(dashboard_attach_photo_review("review-1", upload))
+    assert response["event_id"] == "review-1"
+    assert len(list(tmp_path.iterdir())) == 1
+
+
+def test_web_photo_review_rejects_stale_before_writing(monkeypatch, tmp_path) -> None:
+    from app import main as app_main
+    from app.scanner_service import PhotoReviewConflict
+    monkeypatch.setattr(app_main, "uploaded_images_path", tmp_path)
+
+    def stale_review(event_id):
+        raise PhotoReviewConflict(event_id)
+
+    monkeypatch.setattr(scanner, "require_pending_photo_review", stale_review)
+    upload = UploadFile(filename="photo.jpg", file=BytesIO(b"\xff\xd8\xfftest"), headers=Headers({"content-type": "image/jpeg"}))
+    try:
+        run(dashboard_attach_photo_review("review-1", upload))
+    except HTTPException as exc:
+        assert exc.status_code == 409
+    else:
+        raise AssertionError("stale photo review was accepted")
+    assert not list(tmp_path.iterdir())
+
+
+def test_image_upload_rejects_spoofed_content_and_over_limit(monkeypatch, tmp_path) -> None:
+    from app import main as app_main
+    monkeypatch.setattr(app_main, "uploaded_images_path", tmp_path)
+    for content, expected in [(b"not an image", 400), (b"\xff\xd8\xff" + bytes(8 * 1024 * 1024), 413)]:
+        upload = UploadFile(filename="photo.jpg", file=BytesIO(content), headers=Headers({"content-type": "image/jpeg"}))
+        try:
+            run(upload_product_image(upload))
+        except HTTPException as exc:
+            assert exc.status_code == expected
+        else:
+            raise AssertionError("invalid image upload was accepted")
+    assert not list(tmp_path.iterdir())
 
 
 def test_dashboard_static_includes_product_editor_controls() -> None:
@@ -340,7 +392,7 @@ def test_dashboard_static_includes_product_editor_controls() -> None:
     assert "openReviewDialog" in script
     assert 'id="product-edit-form"' in script
     assert "Save product" in script
-    assert "Request external image" in script
+    assert "Request photo review" in script
     assert "request-image-review" in script
     assert "/dashboard/products" in script
     assert ".polaroid.applied" in script
@@ -583,7 +635,7 @@ def test_delete_scan_event_returns_404_for_missing_event() -> None:
 def test_product_image_upload_returns_fetchable_image_url() -> None:
     upload = UploadFile(
         filename="product.jpg",
-        file=BytesIO(b"fake-jpeg"),
+        file=BytesIO(b"\xff\xd8\xfffake-jpeg"),
         headers=Headers({"content-type": "image/jpeg"}),
     )
 
@@ -591,7 +643,7 @@ def test_product_image_upload_returns_fetchable_image_url() -> None:
 
     assert response["image_url"].startswith("http://lookup.test/uploaded-images/")
     assert response["preview_url"].startswith("/uploaded-images/")
-    assert (uploaded_images_path / response["preview_url"].rsplit("/", 1)[1]).read_bytes() == b"fake-jpeg"
+    assert (uploaded_images_path / response["preview_url"].rsplit("/", 1)[1]).read_bytes() == b"\xff\xd8\xfffake-jpeg"
 
 
 def test_product_image_upload_rejects_non_images() -> None:

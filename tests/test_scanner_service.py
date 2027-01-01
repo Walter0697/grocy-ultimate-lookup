@@ -353,6 +353,43 @@ def test_request_catalog_image_review_reuses_existing_open_review(tmp_path) -> N
     assert len(scanner.store.list(status="pending")) == 1
 
 
+def test_catalog_photo_reopens_ready_variant_without_touching_stock(tmp_path) -> None:
+    grocy = EditableGrocy(editable_details())
+    lookup = FakeLookup(LookupResponse(barcode="123456", found=False))
+    scanner = service(tmp_path, grocy, lookup)
+    first = scanner.request_catalog_image_review(barcode="123456", product_name="Apple", variant_id="apple-red")
+    result = run(scanner.attach_image_to_event(
+        first["event_id"], "http://lookup.test/uploaded-images/apple.jpg",
+        source="web_review_upload", pending_photo_only=True,
+    ))
+    assert result["status"] == "dismissed"
+    reopened = scanner.request_catalog_image_review(barcode="123456", product_name="Apple", variant_id="apple-red")
+    assert reopened["event_id"] == first["event_id"]
+    assert reopened["image_url"] == "http://lookup.test/uploaded-images/apple.jpg"
+    other = scanner.request_catalog_image_review(barcode="123456", product_name="Apple", variant_id="apple-green")
+    assert other["event_id"] != first["event_id"]
+    assert other["image_url"] is None
+    assert grocy.updated == []
+    assert grocy.operations == []
+
+
+def test_duplicate_catalog_photo_confirmation_only_one_wins(tmp_path) -> None:
+    from app.scanner_service import PhotoReviewConflict
+    grocy = EditableGrocy(editable_details())
+    scanner = service(tmp_path, grocy, FakeLookup(LookupResponse(barcode="123456", found=False)))
+    event = scanner.request_catalog_image_review(barcode="123456", product_name="Apple", variant_id="apple")
+    async def concurrent():
+        return await asyncio.gather(*(
+            scanner.attach_image_to_event(event["event_id"], f"http://lookup.test/uploaded-images/{name}.jpg",
+                                          source="web_review_upload", pending_photo_only=True)
+            for name in ("first", "second")
+        ), return_exceptions=True)
+    results = run(concurrent())
+    assert sum(isinstance(result, PhotoReviewConflict) for result in results) == 1
+    assert grocy.operations == []
+    assert grocy.updated == []
+
+
 def test_attach_catalog_image_review_does_not_update_grocy(tmp_path) -> None:
     grocy = EditableGrocy(editable_details())
     lookup = FakeLookup(LookupResponse(barcode="123456", found=False))
@@ -403,6 +440,32 @@ def test_attach_image_to_existing_product_review_updates_product_and_history(tmp
     assert history.items[0].source == "telegram_review_upload"
     assert history.items[0].related_event_id == event["event_id"]
     assert history.items[0].after["image_url"] == "http://lookup.test/uploaded-images/new-image.jpg"
+
+
+def test_web_photo_review_only_updates_product_image(tmp_path) -> None:
+    from app.scanner_service import PhotoReviewConflict
+    grocy = EditableGrocy(editable_details(image_url="https://old.example/product.jpg"))
+    lookup = FakeLookup(LookupResponse(barcode="123456", found=False))
+    scanner = service(tmp_path, grocy, lookup)
+    event = run(scanner.request_image_review(7))
+    updated = run(scanner.attach_image_to_event(
+        event["event_id"], "http://lookup.test/uploaded-images/new.jpg",
+        source="web_review_upload", pending_photo_only=True,
+    ))
+    assert updated["status"] == "dismissed"
+    assert scanner.history_store.list(limit=1).items[0].source == "web_review_upload"
+    assert len(grocy.updated) == 1
+    assert grocy.operations == []
+    assert grocy.product["stock_amount"] == 2
+    # Ordinary scan events are not eligible for the web photo-review endpoint.
+    scan, _ = scanner.store.create(ScanEventRequest(event_id="ordinary", device_id="fixture", barcode="123456", mode="add", quantity=1))
+    try:
+        scanner.require_pending_photo_review(scan["event_id"])
+    except PhotoReviewConflict:
+        pass
+    else:
+        raise AssertionError("ordinary stock scan accepted as photo review")
+    assert len(grocy.updated) == 1
 
 
 def test_attach_image_to_event_exports_original_uploaded_image_when_grocy_rewrites_url(tmp_path) -> None:
