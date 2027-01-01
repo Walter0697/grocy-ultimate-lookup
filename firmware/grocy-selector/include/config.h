@@ -1,6 +1,17 @@
 #pragma once
 
-#if __has_include("local_config.h")
+#if defined(SELECTOR_CI_NETWORK_COMPILE)
+// Deliberately nonempty but unusable fixture values so the CI linker includes
+// the full network path. This target is never uploaded as a hardware artifact.
+#define SELECTOR_NETWORK_ENABLED 1
+#define SELECTOR_WIFI_SSID "compile-only-nonexistent"
+#define SELECTOR_WIFI_PASSWORD "compile-only"
+#define SELECTOR_BASE_URL "https://example.invalid"
+#define SELECTOR_DEVICE_ID "compile-only-selector"
+#define SELECTOR_TOKEN "compile-only-token"
+#define SELECTOR_CA_PEM "compile-only-invalid-cert"
+#define SELECTOR_NTP_HOST "example.invalid"
+#elif __has_include("local_config.h")
 #include "local_config.h"
 #endif
 #ifndef SELECTOR_OLED_ADDRESS

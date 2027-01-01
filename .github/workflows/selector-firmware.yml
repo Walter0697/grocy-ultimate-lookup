@@ -33,7 +33,7 @@ jobs:
         run: python -m pip install platformio==6.1.18
       - name: Compile safe standalone firmware
         run: pio run -e esp32-s3-zero
-      - name: Compile optional network firmware (empty test configuration only)
+      - name: Compile optional network firmware (unusable fixture config, never uploaded)
         run: pio run -e esp32-s3-zero-network-compile
       - name: Prepare complete standalone bench image
         run: |

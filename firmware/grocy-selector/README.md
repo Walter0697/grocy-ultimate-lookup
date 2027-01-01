@@ -60,10 +60,22 @@ it contains anything important. The CI artifact
 `grocy-selector-esp32-s3-zero-bench` contains a separate safe standalone binary
 and, if generated, a merged bench image with checksums. Prefer PlatformIO's
 upload command; do not flash a merged image to a board you have not identified.
+If you deliberately choose the precompiled artifact instead, extract the ZIP,
+verify the SHA256SUMS, install esptool 4.8.1, and write the standalone merged
+image at address 0 on your verified port:
+
+```sh
+python -m pip install esptool==4.8.1
+python -m esptool --chip esp32s3 --port YOUR_PORT write_flash 0x0 bench-full.bin
+```
+
+Do not use this command on a board containing firmware/data you need to keep.
 
 With the screen connected, Serial Monitor should list any I²C ACK addresses.
 If the configured address does not respond, the program leaves the display
-alone and still prints button events to Serial. Try OLED alone first, then
+alone and still prints button events to Serial. Network mode requires an
+OLED ACK at boot and before a POST; electrically responding hardware is not
+proof of a visible display. Reboot after physically checking it. Try OLED alone first, then
 attach each button. Expected behavior:
 
 - Boot: `Hardware TEST / OFF` and `Selection 1/3`.
@@ -74,8 +86,9 @@ attach each button. Expected behavior:
   A key held at boot is ignored until released.
 
 The default build does not initialize the Wi-Fi interface. No server address
-or credentials are shipped. The public network-compile target has blank
-configuration and is a compilation check, not a usable production image.
+or credentials are shipped. The public network-compile target has deliberately fake, unusable configuration
+(including a reserved .invalid hostname and invalid trust anchor), solely to
+force full network code to link. Do not flash this compilation-only target.
 
 ## 3. Optional provisioned network mode
 

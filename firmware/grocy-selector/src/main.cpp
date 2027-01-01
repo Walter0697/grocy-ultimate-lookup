@@ -307,6 +307,17 @@ void navigate(int delta) {
 }
 
 void confirmSelection() {
+    // Never submit blind: electrical ACK is not proof of the OLED controller,
+    // but absence means the operator cannot reliably see the pending state.
+    Wire.beginTransmission(hw::oledAddress);
+    const bool displayResponded = Wire.endTransmission() == 0;
+    if (!oledReady || !displayResponded) {
+        oledReady = false;
+        selection.invalidate();
+        fault = "Not synced: OLED";
+        Serial.println("OLED unavailable; location not submitted. Power off and check display.");
+        return;
+    }
     // Only a deliberate debounced release starts one POST; no auto retry.
     if (WiFi.status() != WL_CONNECTED || !timeReady() || !catalogLoaded ||
         locationIndex(selection.highlighted()) < 0) {
@@ -385,13 +396,13 @@ void setup() {
     next.begin(readButton(hw::next), millis());
     confirm.begin(readButton(hw::ok), millis());
     startDisplay();
-    networkActive = SELECTOR_NETWORK_ENABLED && localConfigValid();
+    networkActive = SELECTOR_NETWORK_ENABLED && oledReady && localConfigValid();
     if (networkActive) {
         Serial.println(secure ? "Network selector (verified TLS)" : "WARNING: explicit unencrypted HTTP mode");
         startWifi();
         renderNetwork();
     } else {
-        Serial.println(SELECTOR_NETWORK_ENABLED ? "Network config rejected; hardware test only" : "Standalone test; WiFi disabled");
+        Serial.println(SELECTOR_NETWORK_ENABLED ? "Network config rejected or OLED unavailable; hardware test only" : "Standalone test; WiFi disabled");
         benchScreen();
     }
 }
