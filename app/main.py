@@ -1,6 +1,5 @@
 import logging
 from pathlib import Path
-import shutil
 import tomllib
 from uuid import uuid4
 from importlib.metadata import PackageNotFoundError, version as package_version
@@ -9,6 +8,7 @@ from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile, sta
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.agent_search import get_codex_worker_availability
 from app.app_settings import (
     AppSettingsStore,
     CommunityCatalogDiff,
@@ -238,9 +238,7 @@ async def put_lookup_settings(product: LookupSettingsUpdate) -> LookupSettingsRe
 
 @app.get("/settings/agent-search")
 async def get_agent_search_availability() -> dict[str, bool | str]:
-    auth_available = Path(settings.agent_search_auth_path).exists()
-    codex_available = shutil.which("codex") is not None
-    available = settings.enable_agent_search and auth_available and codex_available
+    available = await get_codex_worker_availability()
     return {
         "available": available,
         "enabled": settings.enable_agent_search,
@@ -382,7 +380,7 @@ async def retry_agent_search(barcode: str) -> dict:
     if agent_status is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Agent search is unavailable; check Codex CLI and auth mount",
+            detail="Agent search is unavailable; check private Codex worker and subscription login",
         )
     return agent_status
 
