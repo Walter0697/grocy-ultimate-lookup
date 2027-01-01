@@ -12,6 +12,7 @@ service_user="root"
 scanner_token=""
 dry_run="false"
 durable_outbox="false"
+remote_location="false"
 
 usage() {
   cat <<'EOF'
@@ -32,6 +33,7 @@ Options:
   --token TOKEN        Optional scanner token sent as X-Scanner-Token.
   --user USER          Service user. Default: root.
   --durable-outbox     Enable continuous scanning and local receipt queue (new server required).
+  --remote-location    Require confirmed external selector location (requires --durable-outbox and --token).
   --dry-run            Print generated files and commands without installing.
   -h, --help           Show this help.
 EOF
@@ -49,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --token) scanner_token="$2"; shift 2 ;;
     --user) service_user="$2"; shift 2 ;;
     --durable-outbox) durable_outbox="true"; shift ;;
+    --remote-location) remote_location="true"; shift ;;
     --dry-run) dry_run="true"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -71,6 +74,13 @@ fi
 outbox_arg=""
 if [[ "$durable_outbox" == "true" ]]; then
   outbox_arg=" --outbox-file ${state_dir}/outbox.sqlite3"
+fi
+if [[ "$remote_location" == "true" ]]; then
+  if [[ "$durable_outbox" != "true" || -z "$scanner_token" ]]; then
+    echo "--remote-location requires --durable-outbox and --token" >&2
+    exit 2
+  fi
+  outbox_arg+=" --remote-location"
 fi
 
 device_unit="[Unit]

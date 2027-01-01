@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -11,6 +12,7 @@ import sys
 import sqlite3
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from uuid import uuid4
 
@@ -72,6 +74,80 @@ def post_heartbeat(base_url: str, payload: dict, token: str | None = None) -> di
     return post_json(base_url, "/scanner/heartbeat", payload, token=token, timeout=20)
 
 
+def get_location_state(args) -> dict:
+    scanner_id = urllib.parse.quote(args.device_id, safe="")
+    request = urllib.request.Request(
+        f"{args.server.rstrip('/')}/scanner/location/scanners/{scanner_id}",
+        headers=auth_headers(args.token),
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def apply_remote_location(args, state: FileScannerState) -> FileScannerState:
+    """Fetch and acknowledge the current server revision; no cached fallback."""
+    snapshot = get_location_state(args)
+    if not isinstance(snapshot, dict) or snapshot.get("scanner_id") != args.device_id:
+        raise ValueError("Incorrect location response")
+    location = snapshot.get("location_id")
+    name = snapshot.get("location_name")
+    revision = snapshot.get("revision")
+    if (
+        type(location) is not int or location <= 0
+        or not isinstance(name, str) or not name.strip()
+        or type(revision) is not int or revision <= 0
+    ):
+        raise ValueError("No selected location")
+    # The canonical location replaces only location in the captured scanner state;
+    # local mode and quantity remain local. The existing JSON file is never raced
+    # against the GPIO controller's writer.
+    effective = replace(state, location_id=location, location_name=name)
+    scanner_id = urllib.parse.quote(args.device_id, safe="")
+    ack = post_json(
+        args.server, f"/scanner/location/scanners/{scanner_id}/ack",
+        {"revision": revision}, token=args.token, timeout=5,
+    )
+    if (
+        not isinstance(ack, dict)
+        or ack.get("scanner_id") != args.device_id
+        or ack.get("location_id") != location
+        or ack.get("revision") != revision
+        or ack.get("acknowledged_revision") != revision
+        or ack.get("status") != "ready"
+    ):
+        raise ValueError("Location was not acknowledged")
+    return effective
+
+
+def capture_local_state(args) -> FileScannerState:
+    """Fail closed rather than inferring add/default from a corrupt state file."""
+    if args.state_file:
+        raw = json.loads(Path(args.state_file).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("mode") not in {"add", "remove", "set"}:
+            raise ValueError("Invalid scanner mode")
+        if "quantity" not in raw:
+            raise ValueError("Missing quantity")
+        qty = float(raw["quantity"])
+        location = raw.get("location_id")
+        if location is not None and (type(location) is not int or location <= 0):
+            raise ValueError("Invalid location")
+        state = FileScannerState(mode=raw["mode"], quantity=qty, location_id=location, location_name=raw.get("location_name"))
+    else:
+        state = FileScannerState(mode=args.mode, quantity=args.quantity, location_id=args.location_id)
+    if state.mode not in {"add", "remove", "set"}:
+        raise ValueError("Invalid scanner mode")
+    if not math.isfinite(state.quantity) or state.quantity < 0 or (state.mode != "set" and state.quantity <= 0):
+        raise ValueError("Invalid quantity")
+    if state.location_id is not None and (type(state.location_id) is not int or state.location_id <= 0):
+        raise ValueError("Invalid location")
+    return state
+
+
+def capture_scan_state(args) -> FileScannerState:
+    state = capture_local_state(args)
+    return apply_remote_location(args, state) if getattr(args, "remote_location", False) else state
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Send barcode scans to Grocy Ultimate Lookup.")
     parser.add_argument("--server", default="http://localhost:9290", help="Grocy Ultimate Lookup base URL")
@@ -102,6 +178,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--outbox-file", help="Enable nonblocking, durable scanning using this SQLite file (requires receipt-capable server)")
     parser.add_argument("--outbox-status", action="store_true", help="Show outbox state and receipts needing review without sending")
+    parser.add_argument("--remote-location", action="store_true",
+                        help="Require an authenticated, current server location before accepting each new scan (requires outbox and token)")
     parser.add_argument("barcode", nargs="?", help="Barcode to send once; omit for scanner stdin loop")
     return parser.parse_args()
 
@@ -120,9 +198,9 @@ def payload(args: argparse.Namespace, barcode: str) -> dict:
     return data
 
 
-def heartbeat_payload(args: argparse.Namespace) -> dict:
-    if args.state_file:
-        state = read_state(args.state_file)
+def heartbeat_payload(args: argparse.Namespace, state: FileScannerState | None = None) -> dict:
+    if state is not None or args.state_file:
+        state = state if state is not None else read_state(args.state_file)
         data = {
             "device_id": args.device_id,
             "mode": state.mode,
@@ -216,29 +294,14 @@ def queued_scan(args, outbox: ScannerOutbox, barcode: str) -> bool:
     if not barcode.strip():
         return False
     try:
-        # State and location are captured at scan time, not when the server returns.
-        if args.state_file:
-            # A missing or corrupted mode file must not silently turn "remove"
-            # into "add". The operator can restore the shared state and re-scan.
-            raw = json.loads(Path(args.state_file).read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or raw.get("mode") not in {"add", "remove", "set"}:
-                raise ValueError("Invalid scanner mode")
-            if "quantity" not in raw:
-                raise ValueError("Missing quantity")
-            qty = float(raw["quantity"])
-            location = raw.get("location_id")
-            if location is not None and (type(location) is not int or location <= 0):
-                raise ValueError("Invalid location")
-            state = FileScannerState(mode=raw["mode"], quantity=qty, location_id=location, location_name=raw.get("location_name"))
-            data = payload_from_state(args.device_id, barcode, state)
-        else:
-            data = payload(args, barcode)
-        qty = float(data["quantity"])
-        if not math.isfinite(qty) or qty < 0 or (data["mode"] != "set" and qty <= 0):
-            raise ValueError("Invalid quantity")
+        # Capture the current location before durable enqueue. Delivery/retries
+        # never re-read it or rewrite already captured receipts.
+        state = capture_scan_state(args)
+        data = payload_from_state(args.device_id, barcode, state)
         receipt = outbox.enqueue(data)
     except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
-        print(f"NOT QUEUED: {barcode.strip()} ({type(exc).__name__}); check disk and scan again", file=sys.stderr, flush=True)
+        hint = "check location sync and scan again" if getattr(args, "remote_location", False) else "check disk/state and scan again"
+        print(f"NOT QUEUED: {barcode.strip()} ({type(exc).__name__}); {hint}", file=sys.stderr, flush=True)
         return False
     print(f"QUEUED: {data['barcode']} {data['mode'].upper()} x{data['quantity']} @ {data.get('location_id', 'default')} ({receipt})", file=sys.stderr, flush=True)
     return True
@@ -283,12 +346,20 @@ def run_queued(args) -> int:
             wake.clear()
 
     def heartbeat_loop():
+        remote = getattr(args, "remote_location", False)
+        last_status = None
         while not stop.is_set():
             try:
-                post_heartbeat(args.server, heartbeat_payload(args), token=args.token)
+                state = capture_scan_state(args) if remote else None
+                post_heartbeat(args.server, heartbeat_payload(args, state), token=args.token)
+                message = f"Ready: {state.status()}" if state is not None else None
             except Exception:
-                print("Heartbeat unavailable; scans can still be queued", file=sys.stderr, flush=True)
-            stop.wait(30)
+                message = ("NOT SYNCED: location unavailable; new scans will be refused"
+                           if remote else "Heartbeat unavailable; scans can still be queued")
+            if message and message != last_status:
+                print(message, file=sys.stderr, flush=True)
+            last_status = message
+            stop.wait(2 if remote else 30)
 
     worker = threading.Thread(target=deliver_loop, daemon=True)
     heartbeat = threading.Thread(target=heartbeat_loop, daemon=True)
@@ -298,7 +369,10 @@ def run_queued(args) -> int:
     try:
         detected = detect_scanner_candidate() if args.scanner_device == "auto" else None
         input_device = choose_input_source(args, detected=detected)
-        print("Ready. Each scan is saved locally before delivery.", file=sys.stderr, flush=True)
+        if getattr(args, "remote_location", False):
+            print("Waiting for synced location. New scans require server location; queued receipts are preserved.", file=sys.stderr, flush=True)
+        else:
+            print("Ready. Each scan is saved locally before delivery.", file=sys.stderr, flush=True)
         for barcode in iter_barcode_scans(input_device) if input_device else sys.stdin:
             if queued_scan(args, outbox, barcode):
                 wake.set()
@@ -321,6 +395,9 @@ def main() -> int:
         return list_input_devices()
     if args.outbox_status and not args.outbox_file:
         print("--outbox-status requires --outbox-file", file=sys.stderr)
+        return 2
+    if args.remote_location and (not args.outbox_file or not args.token):
+        print("--remote-location requires --outbox-file and --token", file=sys.stderr)
         return 2
     if args.outbox_file:
         return run_queued(args)

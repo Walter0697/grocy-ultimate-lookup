@@ -306,3 +306,86 @@ response fails closed and blocks later sends. The old synchronous mode remains
 available by omitting the outbox flag.
 
 Bench validation still needed: a real USB scanner and isolated Grocy test stock.
+
+
+## Optional separate ESP32 location selector (HTTP)
+
+The ESP32 is a location selector only; keep the USB barcode scanner connected
+to the Pi. The selector needs neither the Grocy API key nor the scanner's
+token. No stock mutation happens when a location is selected.
+
+On the server configure a private .env (example IDs and placeholders only):
+
+```dotenv
+SCANNER_DEVICE_TOKENS=kitchen-pi:replace-with-pi-token
+SCANNER_SELECTOR_BINDINGS=kitchen-selector:kitchen-pi
+SCANNER_SELECTOR_TOKENS=kitchen-selector:replace-with-different-selector-token
+SCANNER_LOCATION_PATH=/data/scanner-locations.sqlite3
+```
+
+Use different strong tokens for every device. Bindings are comma-separated
+`selector-id:scanner-id` pairs; the selector cannot supply an arbitrary
+scanner ID. Keep both APIs on a trusted LAN or use HTTPS with certificate
+validation. Do not expose the existing legacy unauthenticated scan/dashboard
+routes to an untrusted network. Keep real tokens out of source and logs.
+
+Start the same Pi scanner with `--remote-location --outbox-file PATH --token TOKEN`
+(or add `--remote-location --durable-outbox` to the Pi service installer).
+The option is off by default; existing local GPIO selection works unchanged
+without it. In remote mode the Pi's *effective* scan state overlays the fresh
+remote shelf on local mode and quantity. The local state JSON is not overwritten,
+so the controller cannot accidentally race a remote update. Disable the Pi's
+local location controls in this mode; the external selector is authoritative.
+The Pi polls every two seconds and verifies the location again immediately
+before accepting each new barcode.
+
+### Selector API contract
+
+All three calls below require `X-Selector-Token: <selector-token>`.
+
+- `GET /scanner/location/selectors/kitchen-selector/locations`: array of
+  available Grocy locations, e.g. `[{"id":3,"name":"Pantry"}]`. Populate the
+  OLED from the names and retain IDs.
+- `GET /scanner/location/selectors/kitchen-selector`: current selection
+  (including revision); initial revision is 0 and status is `unselected`.
+- `POST /scanner/location`: confirm a highlighted location.
+  ```json
+  {"selector_id":"kitchen-selector","location_id":3,"expected_revision":0}
+  ```
+
+The POST returns the stored canonical selection (id/name and revision), not
+confirmation that a Pi has applied it. After selection, poll the selector GET.
+Render Ready only if the response has `status:"ready"` and
+`acknowledged_revision` equals the current selection revision. The scanner
+refreshes acknowledgement as it polls. A selection that has not been
+acknowledged within ten seconds reports `pending`; mark the OLED Not synced
+on HTTP error, network disconnect, or any other state. Do not keep showing
+Ready from a cached successful response. A stale revision gives HTTP 409:
+reload current state and request a new selection only after explicit user
+confirmation; never write an old retry over a newer choice. Unknown locations
+return 404, and authentication failures return 401/403.
+
+Pi calls use `X-Scanner-Token`, not the selector token. The server strictly
+authenticates every new location route:
+
+- `GET /scanner/location/scanners/kitchen-pi`: read and validate current
+  selection; unknown or deleted selections cannot be silently used.
+- `POST /scanner/location/scanners/kitchen-pi/ack`: acknowledge only the
+  effective current revision, JSON `{"revision":1}`. Stale acknowledgements
+  fail with 409. The scanner runs this automatically.
+
+If the server/Grocy cannot confirm the current remote selection, the Pi
+refuses new barcodes and asks the operator to re-scan once sync is restored,
+rather than guessing the shelf. Previously enqueued scans continue delivering
+with their *original* location and unique receipt; do not re-scan them.
+Selections already confirmed before another location change remain part
+of the capture-time receipt history. Wait for Ready before scanning. Selection
+and acknowledgement are durable in the location SQLite file; Ready itself is
+a short-lived acknowledgement, not a claim that a disconnected scanner is
+still online.
+
+First test with a fixture: select Pantry, wait for Ready, queue one scan; then
+select Fridge, wait for Ready, queue another. Deliver both afterwards and
+verify each uses its captured location. Also disconnect the selector/Pi and
+verify no new scan silently uses a stale location. Firmware and physical
+device bench verification remain separate from this API/client change.
