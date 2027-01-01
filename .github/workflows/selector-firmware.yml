@@ -1,0 +1,52 @@
+name: Selector firmware
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'firmware/grocy-selector/**'
+      - '.github/workflows/selector-firmware.yml'
+  pull_request:
+    paths:
+      - 'firmware/grocy-selector/**'
+      - '.github/workflows/selector-firmware.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    name: Hardware-test binary and selector logic
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: firmware/grocy-selector
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test debounce and selection protocol on host
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/logic_test.cpp -o /tmp/selector-logic-test
+          /tmp/selector-logic-test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PlatformIO
+        run: python -m pip install platformio==6.1.18
+      - name: Compile safe standalone firmware
+        run: pio run -e esp32-s3-zero
+      - name: Compile optional network firmware (unusable fixture config, never uploaded)
+        run: pio run -e esp32-s3-zero-network-compile
+      - name: Prepare complete standalone bench image
+        run: |
+          mkdir -p artifact
+          cp .pio/build/esp32-s3-zero/firmware.bin artifact/firmware.bin
+          cp .pio/build/esp32-s3-zero/bootloader.bin artifact/bootloader.bin
+          cp .pio/build/esp32-s3-zero/partitions.bin artifact/partitions.bin
+          cp "$HOME/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin" artifact/boot_app0.bin
+          python "$HOME/.platformio/packages/tool-esptoolpy/esptool.py" --chip esp32s3 merge_bin --flash_mode dio --flash_size 4MB -o artifact/bench-full.bin 0x0 artifact/bootloader.bin 0x8000 artifact/partitions.bin 0xe000 artifact/boot_app0.bin 0x10000 artifact/firmware.bin
+          (cd artifact && sha256sum *.bin > SHA256SUMS)
+      - name: Upload standalone hardware test binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: grocy-selector-esp32-s3-zero-bench
+          path: firmware/grocy-selector/artifact/
+          if-no-files-found: error

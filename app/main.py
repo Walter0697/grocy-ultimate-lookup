@@ -1,6 +1,5 @@
 import logging
 from pathlib import Path
-import shutil
 import tomllib
 from uuid import uuid4
 from importlib.metadata import PackageNotFoundError, version as package_version
@@ -9,6 +8,7 @@ from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile, sta
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.agent_search import get_codex_worker_availability
 from app.app_settings import (
     AppSettingsStore,
     CommunityCatalogDiff,
@@ -57,7 +57,8 @@ from app.models import (
 )
 from app.orchestrator import LookupOrchestrator
 from app.scanner_devices import ScannerDeviceRegistry, expected_device_token
-from app.scanner_service import ScannerService
+from app.scanner_locations import build_scanner_location_router
+from app.scanner_service import DeviceScanConflict, PhotoReviewConflict, ScannerService
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,7 @@ catalog_source_registry = CommunityCatalogSourceRegistry(app_settings_store)
 orchestrator = LookupOrchestrator(settings_store=app_settings_store)
 scanner = ScannerService(lookup=orchestrator)
 scanner_devices = ScannerDeviceRegistry()
+app.include_router(build_scanner_location_router(lambda: scanner.grocy.get_objects("locations")))
 manual_category_store = ManualCategoryStore(settings.manual_categories_path)
 static_path = Path(__file__).parent / "static"
 uploaded_images_path = Path(settings.uploaded_images_path)
@@ -238,9 +240,7 @@ async def put_lookup_settings(product: LookupSettingsUpdate) -> LookupSettingsRe
 
 @app.get("/settings/agent-search")
 async def get_agent_search_availability() -> dict[str, bool | str]:
-    auth_available = Path(settings.agent_search_auth_path).exists()
-    codex_available = shutil.which("codex") is not None
-    available = settings.enable_agent_search and auth_available and codex_available
+    available = await get_codex_worker_availability()
     return {
         "available": available,
         "enabled": settings.enable_agent_search,
@@ -382,7 +382,7 @@ async def retry_agent_search(barcode: str) -> dict:
     if agent_status is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Agent search is unavailable; check Codex CLI and auth mount",
+            detail="Agent search is unavailable; check private Codex worker and subscription login",
         )
     return agent_status
 
@@ -419,9 +419,20 @@ async def save_uploaded_product_image(file: UploadFile) -> dict[str, str]:
     if suffix is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Upload must be a JPEG, PNG, WebP, or GIF image")
 
-    content = await file.read()
+    # Read at most one byte over the advertised limit; don't load huge files.
+    content = await file.read(8 * 1024 * 1024 + 1)
     if len(content) > 8 * 1024 * 1024:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Image upload must be 8 MB or smaller")
+    # Content-Type comes from the client. Check the matching file signature before
+    # storing a public/static upload; extensions and filenames are not trusted.
+    signatures = {
+        ".jpg": content.startswith(b"\xff\xd8\xff"),
+        ".png": content.startswith(b"\x89PNG\r\n\x1a\n"),
+        ".webp": len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP",
+        ".gif": content.startswith((b"GIF87a", b"GIF89a")),
+    }
+    if not signatures[suffix]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File content does not match the image type")
 
     file_name = f"{uuid4().hex}{suffix}"
     target = uploaded_images_path / file_name
@@ -464,6 +475,23 @@ async def attach_scan_event_image(event_id: str, file: UploadFile = File(...)) -
         return await scanner.attach_image_to_event(event_id, uploaded["image_url"])
     except KeyError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan event not found")
+    except GrocyError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+
+
+@app.post("/dashboard/photo-reviews/{event_id}/image")
+async def dashboard_attach_photo_review(event_id: str, file: UploadFile = File(...)) -> dict:
+    """Attach a photo only to a current review, never apply a stock operation."""
+    try:
+        scanner.require_pending_photo_review(event_id)
+        uploaded = await save_uploaded_product_image(file)
+        return await scanner.attach_image_to_event(
+            event_id, uploaded["image_url"], source="web_review_upload", pending_photo_only=True
+        )
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo review is no longer available")
+    except PhotoReviewConflict:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This photo review is no longer pending. Refresh Dashboard.")
     except GrocyError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
@@ -512,13 +540,21 @@ async def external_dashboard_request_image_review(
     return await dashboard_request_image_review(product_id)
 
 
+@app.get("/scanner/capabilities")
+async def scanner_capabilities() -> dict[str, str]:
+    return {"receipt_protocol": "device-scan-v1"}
+
+
 @app.post("/scanner/scan", response_model=DeviceScanResponse)
 async def create_device_scan(
     event: DeviceScanRequest,
     x_scanner_token: str | None = Header(default=None),
 ) -> DeviceScanResponse:
     require_scanner_token(event.device_id, x_scanner_token)
-    return await scanner.process_device_scan(event)
+    try:
+        return await scanner.process_device_scan(event)
+    except DeviceScanConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @app.post("/scanner/heartbeat", response_model=DeviceStatus)

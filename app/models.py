@@ -1,4 +1,5 @@
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
@@ -74,6 +75,7 @@ class ScanEventRequest(BaseModel):
 
 
 class DeviceScanRequest(BaseModel):
+    request_id: UUID | None = None
     device_id: str = Field(min_length=1, max_length=120)
     barcode: str = Field(min_length=1, max_length=120)
     mode: Literal["add", "remove", "set"] = "add"
@@ -88,6 +90,7 @@ class DeviceScanRequest(BaseModel):
 
 
 class DeviceScanResponse(BaseModel):
+    request_id: UUID | None = None
     event_id: str
     status: str
     barcode: str

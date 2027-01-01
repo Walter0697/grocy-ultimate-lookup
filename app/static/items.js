@@ -64,6 +64,7 @@ let addItemCategoryId = null;
 let itemImagePreviewUrl = "";
 let catalogImagePollTimer = null;
 let activeCatalogImageEventId = null;
+let selectedCatalogPhoto = null;
 
 const VARIANT_OVERRIDE_KEY = "items-variant-overrides";
 
@@ -247,8 +248,9 @@ function stopCatalogImagePoll() {
   $("#variant-image-preview")?.classList.remove("items-image-waiting");
 }
 
-function applyCatalogImageToDialog(variantId, imageUrl) {
+function applyCatalogImageToDialog(variantId, imageUrl, eventId) {
   const previewUrl = catalogImagePreviewUrl(imageUrl);
+  selectedCatalogPhoto = {variantId, eventId, imageUrl: previewUrl};
   const category = categoryByVariantId(variantId);
   $("#variant-image-url-input").value = previewUrl;
   const preview = $("#variant-image-preview");
@@ -271,10 +273,10 @@ function setCatalogImageWaiting(waiting) {
     } else {
       button.disabled = false;
       button.classList.remove("busy-button");
-      button.textContent = button.dataset.label || "Request external image";
+      button.textContent = button.dataset.label || "Request photo on Dashboard";
     }
   }
-  if (status) status.textContent = waiting ? "Pending on Dashboard — upload from your external client." : "";
+  if (status) status.textContent = waiting ? "Pending on Dashboard — open the photo review in your mobile browser." : "";
   preview?.classList.toggle("items-image-waiting", waiting);
 }
 
@@ -292,14 +294,15 @@ async function requestCatalogImageReview(variant) {
       location_id: locationId ? Number(locationId) : null,
     }),
   });
+  if (dialogVariantId !== variant.id) return;
   activeCatalogImageEventId = event.event_id;
   if (event.image_url) {
-    applyCatalogImageToDialog(variant.id, event.image_url);
-    toast("External image already available.");
+    applyCatalogImageToDialog(variant.id, event.image_url, event.event_id);
+    toast("Photo ready. Confirm stock separately when ready.");
     return;
   }
   if (event.status !== "pending") return;
-  toast("Waiting for external image — see Dashboard Needs review.");
+  toast("Photo request added — open Dashboard Needs review to upload.");
   startCatalogImagePoll(event.event_id, variant.id);
 }
 
@@ -314,11 +317,12 @@ function startCatalogImagePoll(eventId, variantId) {
     }
     try {
       const event = await api(`/scan-events/${eventId}`);
+      if (dialogVariantId !== variantId || activeCatalogImageEventId !== eventId) return;
       if (event.image_url) {
-        applyCatalogImageToDialog(variantId, event.image_url);
+        applyCatalogImageToDialog(variantId, event.image_url, eventId);
         stopCatalogImagePoll();
-        api(`/scan-events/${eventId}`, { method: "DELETE" }).catch(() => {});
-        toast("External image received.");
+        // Retain the ready photo until the user successfully confirms stock.
+        toast("Photo ready. Confirm stock separately when ready.");
       } else if (!["pending", "researching", "processing"].includes(event.status)) {
         stopCatalogImagePoll();
       }
@@ -802,8 +806,11 @@ function variantDetailFieldsMarkup(category, variant) {
       <legend>Item photo</legend>
       <p class="items-photo-help">Shown in your catalog and sent to Grocy when you confirm stock.</p>
       <div id="variant-image-preview" class="items-item-photo-preview" aria-live="polite">${variantImagePreviewMarkup(category, variant)}</div>
-      <label class="items-upload-label">Upload image<input type="file" id="variant-image-upload" accept="image/*"></label>
-      <button type="button" id="request-catalog-image-button" class="secondary">Request external image</button>
+      <div class="photo-picker"><div class="photo-picker-actions">
+        <label class="photo-picker-control"><span>Take photo</span><input type="file" id="variant-image-camera" accept="image/jpeg,image/png,image/webp,image/gif" capture="environment" aria-label="Take photo"></label>
+        <label class="photo-picker-control"><span>Choose image</span><input type="file" id="variant-image-upload" accept="image/jpeg,image/png,image/webp,image/gif" aria-label="Choose image"></label>
+      </div><p id="variant-photo-status" class="photo-picker-status" role="status" aria-live="polite">JPEG, PNG, WebP or GIF · up to 8 MB</p></div>
+      <button type="button" id="request-catalog-image-button" class="secondary">Request photo on Dashboard</button>
       <p id="catalog-image-status" class="items-photo-help" aria-live="polite"></p>
       <button type="button" id="clear-variant-image-button" class="secondary items-clear-photo-button">Remove photo</button>
       <input type="hidden" id="variant-image-url-input" value="${escapeHtml(variant.image_url || "")}">
@@ -860,6 +867,7 @@ function openVariantDialog(variantId) {
   if (!category || !variant) return;
   closeItemsDialogs("#items-dialog");
   dialogVariantId = variantId;
+  selectedCatalogPhoto = null;
   $("#items-dialog-content").innerHTML = dialogMarkup(category, variant);
   $("#items-dialog").showModal();
   StockConfirm.updateConfirmLabel($("#item-confirm-form"));
@@ -961,6 +969,11 @@ document.addEventListener("submit", async event => {
     if (category && activeCategoryId === category.id) {
       refreshExpansionContent(category);
     }
+    if (selectedCatalogPhoto?.variantId === variantId && selectedCatalogPhoto.imageUrl === detail.image_url) {
+      await api(`/scan-events/${encodeURIComponent(selectedCatalogPhoto.eventId)}`, { method: "DELETE" }).catch(() => {});
+      selectedCatalogPhoto = null;
+    }
+    stopCatalogImagePoll();
     const stockLabel = result.stock_after != null ? ` — stock now ${result.stock_after}` : "";
     toast(`${detail.name} updated in Grocy${stockLabel}. See Dashboard for the event.`);
     dialogVariantId = null;
@@ -992,6 +1005,9 @@ $("#items-dialog").addEventListener("click", event => {
   if (event.target.matches("#clear-variant-image-button")) {
     $("#variant-image-url-input").value = "";
     $("#variant-image-upload").value = "";
+    $("#variant-image-camera").value = "";
+    selectedCatalogPhoto = null;
+    stopCatalogImagePoll();
     const category = categoryByVariantId(dialogVariantId);
     $("#variant-image-preview").innerHTML = variantImagePreviewMarkup(category, { image_url: "" });
     return;
@@ -1004,19 +1020,35 @@ $("#items-dialog").addEventListener("click", event => {
   }
 });
 $("#items-dialog")?.addEventListener("change", async event => {
-  if (!event.target.matches("#variant-image-upload")) return;
+  if (!event.target.matches("#variant-image-upload, #variant-image-camera")) return;
   const file = event.target.files?.[0];
   if (!file) return;
-  event.target.disabled = true;
+  const variantId = dialogVariantId;
+  const status = $("#variant-photo-status");
+  const controls = [$("#variant-image-upload"), $("#variant-image-camera")];
+  const confirm = $("#item-confirm-form .confirm-scan");
+  stopCatalogImagePoll();
+  selectedCatalogPhoto = null;
+  controls.forEach(control => { control.disabled = true; });
+  if (confirm) confirm.disabled = true;
+  status.classList.remove("photo-picker-error");
+  status.textContent = "Uploading photo…";
   try {
     await uploadLookupImage(file, {
       previewSelector: "#variant-image-preview",
       urlInputSelector: "#variant-image-url-input",
+      isCurrent: () => dialogVariantId === variantId && status.isConnected && $("#items-dialog").open,
     });
+    if (!status.isConnected) return;
+    status.textContent = `${file.name} · Uploaded; confirm to save changes.`;
   } catch (error) {
-    toast(error.message);
+    if (status.isConnected) {
+      status.classList.add("photo-picker-error");
+      status.textContent = error.message;
+    }
   } finally {
-    event.target.disabled = false;
+    controls.forEach(control => { control.disabled = false; control.value = ""; });
+    if (confirm) confirm.disabled = false;
   }
 });
 
@@ -1202,7 +1234,9 @@ function closeAddItemDialog() {
   syncItemsPageInert();
 }
 
-async function uploadLookupImage(file, { previewSelector, urlInputSelector }) {
+async function uploadLookupImage(file, { previewSelector, urlInputSelector, isCurrent = () => true }) {
+  if (!["image/jpeg", "image/png", "image/webp", "image/gif"].includes(file.type)) throw new Error("Choose a JPEG, PNG, WebP or GIF image.");
+  if (!file.size || file.size > 8 * 1024 * 1024) throw new Error("Image must be non-empty and 8 MB or smaller.");
   const body = new FormData();
   body.append("file", file);
   const response = await fetch("/product-image-uploads", { method: "POST", body });
@@ -1211,6 +1245,7 @@ async function uploadLookupImage(file, { previewSelector, urlInputSelector }) {
     throw new Error(parseApiError(error, "Image upload failed"));
   }
   const uploaded = await response.json();
+  if (!isCurrent()) return "";
   $(urlInputSelector).value = uploaded.preview_url;
   $(previewSelector).innerHTML = `<img src="${escapeHtml(uploaded.preview_url)}" alt="">`;
   return uploaded.preview_url;

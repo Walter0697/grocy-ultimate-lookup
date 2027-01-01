@@ -1,6 +1,8 @@
+import asyncio
 import json
+from hashlib import sha256
 import logging
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from app.app_settings import AppSettingsStore
 from app.auto_created_store import AutoCreatedProductStore
@@ -20,9 +22,17 @@ from app.models import (
 )
 from app.orchestrator import LookupOrchestrator
 from app.product_edit_history import ProductEditHistoryStore
-from app.scan_events import ScanEventStore
+from app.scan_events import DEVICE_RECEIPT_PREFIX, ScanEventStore
 
 logger = logging.getLogger(__name__)
+
+
+class DeviceScanConflict(ValueError):
+    """A device reused its receipt ID with a different stock operation."""
+
+
+class PhotoReviewConflict(ValueError):
+    """A photo upload is not associated with a pending photo review."""
 
 
 class ScannerService:
@@ -37,6 +47,7 @@ class ScannerService:
         history_store: ProductEditHistoryStore | None = None,
         community_catalog=None,
     ) -> None:
+        self._photo_upload_lock = asyncio.Lock()
         self.settings_store = settings_store or AppSettingsStore(settings.app_settings_path)
         self.store = store or ScanEventStore(settings.scan_events_path)
         self.grocy = grocy or GrocyClient()
@@ -62,17 +73,25 @@ class ScannerService:
             return self.store.update(request.event_id, status="failed", error=str(exc))
 
     async def process_device_scan(self, request: DeviceScanRequest) -> dict:
-        event = await self.process(
-            ScanEventRequest(
-                event_id=self._device_event_id(request.device_id),
-                device_id=request.device_id,
-                barcode=request.barcode,
-                mode=request.mode,
-                quantity=request.quantity,
-                location_id=request.location_id,
-            )
+        event_id = self._device_event_id(request.device_id, request.request_id)
+        operation = ScanEventRequest(
+            event_id=event_id,
+            device_id=request.device_id,
+            barcode=request.barcode,
+            mode=request.mode,
+            quantity=request.quantity,
+            location_id=request.location_id,
         )
-        return self._device_response(event)
+        event = await self.process(operation)
+        if request.request_id is not None:
+            # The same ID represents the exact original scan, not the next item.
+            if any(event[key] != getattr(operation, key) for key in
+                   ("device_id", "barcode", "mode", "quantity", "location_id")):
+                raise DeviceScanConflict("Scan request ID was reused with a different operation")
+        response = self._device_response(event)
+        if request.request_id is not None:
+            response["request_id"] = request.request_id
+        return response
 
     async def preview(self, barcode: str) -> dict:
         grocy_product = await self.grocy.find_product_by_barcode(barcode)
@@ -312,9 +331,9 @@ class ScannerService:
         variant_id: str,
         location_id: int | None = None,
     ) -> dict:
-        existing_review = self.store.get_open_review_by_barcode(
+        existing_review = self.store.get_catalog_photo_review(
             barcode=barcode,
-            review_kind="catalog_image",
+            variant_id=variant_id,
         )
         if existing_review is not None:
             return existing_review
@@ -335,7 +354,28 @@ class ScannerService:
             },
         )
 
-    async def attach_image_to_event(self, event_id: str, image_url: str) -> dict:
+    def require_pending_photo_review(self, event_id: str) -> dict:
+        event = self._required(event_id)
+        if event.get("review_kind") not in {"catalog_image", "image_update"} or event.get("status") != "pending":
+            raise PhotoReviewConflict(event_id)
+        return event
+
+    async def attach_image_to_event(
+        self,
+        event_id: str,
+        image_url: str,
+        *,
+        source: str = "telegram_review_upload",
+        pending_photo_only: bool = False,
+    ) -> dict:
+        # Recheck the event after acquiring the lock: two phone/browser uploads
+        # cannot both complete a single pending review.
+        async with self._photo_upload_lock:
+            if pending_photo_only:
+                self.require_pending_photo_review(event_id)
+            return await self._attach_image_to_event(event_id, image_url, source=source)
+
+    async def _attach_image_to_event(self, event_id: str, image_url: str, *, source: str) -> dict:
         event = self._required(event_id)
         if event.get("review_kind") == "catalog_image":
             payload = event.get("lookup_payload") or {}
@@ -380,7 +420,7 @@ class ScannerService:
             barcode=barcode,
             before_snapshot=before_snapshot,
             updated=updated,
-            source="telegram_review_upload",
+            source=source,
             related_event_id=event_id,
             original_source=original_source,
             export_image_url=image_url,
@@ -556,7 +596,11 @@ class ScannerService:
         )
 
     @staticmethod
-    def _device_event_id(device_id: str) -> str:
+    def _device_event_id(device_id: str, request_id: UUID | None = None) -> str:
+        if request_id is not None:
+            # Hash the complete device identity so similar names cannot collide.
+            digest = sha256(device_id.encode("utf-8")).hexdigest()
+            return f"{DEVICE_RECEIPT_PREFIX}{digest}-{request_id.hex}"
         safe_device = "".join(char if char.isalnum() or char in {"-", "_"} else "-" for char in device_id).strip("-")
         return f"{safe_device or 'device'}-{uuid4().hex}"
 
@@ -569,6 +613,10 @@ class ScannerService:
             message = "Product needs dashboard review before stock can be changed"
         elif event["status"] == "researching":
             message = "Product lookup is still researching; check the dashboard"
+        elif event["status"] == "processing":
+            message = "Original scan is still processing; check the same receipt, not a new scan"
+        elif event["status"] == "dismissed":
+            message = "Original scan receipt was dismissed; no additional stock change applied"
         else:
             message = event.get("error") or "Scan failed; check the dashboard"
         return {

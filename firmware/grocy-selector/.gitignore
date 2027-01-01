@@ -1,0 +1,3 @@
+.pio/
+include/local_config.h
+artifact/

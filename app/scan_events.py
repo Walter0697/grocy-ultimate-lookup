@@ -8,6 +8,9 @@ from typing import Any
 from app.models import ScanEventListResponse, ScanEventRequest
 
 
+DEVICE_RECEIPT_PREFIX = "device-scan-v1-"
+
+
 class ScanEventStore:
     DASHBOARD_FILTERS = ("all", "review", "applied", "failed")
 
@@ -53,18 +56,19 @@ class ScanEventStore:
                 db.execute("ALTER TABLE scan_events ADD COLUMN review_kind TEXT")
 
     def create(self, event: ScanEventRequest) -> tuple[dict, bool]:
-        existing = self.get(event.event_id)
-        if existing:
-            return existing, False
+        # Claim an event in a single SQLite statement, even with concurrent workers.
         with self._connect() as db:
-            db.execute(
+            cursor = db.execute(
                 """
                 INSERT INTO scan_events (event_id, device_id, barcode, mode, quantity, location_id, status)
                 VALUES (?, ?, ?, ?, ?, ?, 'processing')
+                ON CONFLICT(event_id) DO NOTHING
                 """,
                 (event.event_id, event.device_id, event.barcode, event.mode, event.quantity, event.location_id),
             )
-        return self.get(event.event_id), True
+            row = db.execute("SELECT * FROM scan_events WHERE event_id = ?", (event.event_id,)).fetchone()
+            assert row is not None
+            return self._row(row), cursor.rowcount == 1
 
     def get(self, event_id: str) -> dict | None:
         with self._connect() as db:
@@ -102,6 +106,24 @@ class ScanEventStore:
                 (barcode, review_kind),
             ).fetchone()
         return self._row(row) if row else None
+
+    def get_catalog_photo_review(self, *, barcode: str, variant_id: str) -> dict | None:
+        # Find a specific variant's pending or ready photo, not another variant's.
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM scan_events WHERE barcode = ? AND review_kind = 'catalog_image' "
+                "AND status IN ('pending', 'researching', 'failed', 'processing', 'dismissed') "
+                "ORDER BY updated_at DESC, created_at DESC",
+                (barcode,),
+            ).fetchall()
+        for row in rows:
+            event = self._row(row)
+            payload = event.get("lookup_payload") or {}
+            if not isinstance(payload, dict) or payload.get("variant_id") != variant_id:
+                continue
+            if event["status"] != "dismissed" or (payload.get("catalog_image_ready") and event.get("image_url")):
+                return event
+        return None
 
     def create_review_event(
         self,
@@ -264,7 +286,16 @@ class ScanEventStore:
 
     def delete(self, event_id: str) -> bool:
         with self._connect() as db:
-            cursor = db.execute("DELETE FROM scan_events WHERE event_id = ?", (event_id,))
+            if event_id.startswith(DEVICE_RECEIPT_PREFIX):
+                # Dismiss a device receipt in the UI, but keep its idempotency key.
+                # A delayed network replay must never recreate an already handled scan.
+                cursor = db.execute(
+                    "UPDATE scan_events SET status = 'dismissed', updated_at = CURRENT_TIMESTAMP "
+                    "WHERE event_id = ? AND status NOT IN ('processing', 'dismissed')",
+                    (event_id,),
+                )
+            else:
+                cursor = db.execute("DELETE FROM scan_events WHERE event_id = ?", (event_id,))
         return cursor.rowcount > 0
 
     def _row(self, row: sqlite3.Row) -> dict:

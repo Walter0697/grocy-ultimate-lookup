@@ -312,14 +312,14 @@ def test_lookup_settings_endpoint_reads_and_saves_without_exposing_api_key(monke
     assert not hasattr(loaded, "llm_api_key")
 
 
-def test_agent_search_availability_reports_runtime_capability(monkeypatch, tmp_path) -> None:
-    auth_file = tmp_path / "auth.json"
-    auth_file.write_text("{}")
-    monkeypatch.setattr("app.main.settings.enable_agent_search", True)
-    monkeypatch.setattr("app.main.settings.agent_search_auth_path", str(auth_file))
-    monkeypatch.setattr("app.main.shutil.which", lambda command: "/usr/local/bin/codex" if command == "codex" else None)
+def test_agent_search_availability_reports_runtime_capability(monkeypatch) -> None:
+    async def available():
+        return True
 
+    monkeypatch.setattr("app.main.settings.enable_agent_search", True)
+    monkeypatch.setattr("app.main.get_codex_worker_availability", available)
     status = run(get_agent_search_availability())
 
     assert status["available"] is True
+    assert status["enabled"] is True
     assert status["status"] == "Codex based search is available"
